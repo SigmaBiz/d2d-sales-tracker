@@ -26,6 +26,42 @@ export function haversineMiles(lat1: number, lng1: number, lat2: number, lng2: n
 
 export class HailHistoryService {
   /**
+   * Storms affecting a point, aggregated IN POSTGRES via storms_for_point().
+   *
+   * Replaces the client-side bounding-box scan for the address-search path.
+   * That scan had no `.limit()`: ~93 rows per storm date in a 3-mile box, which
+   * is harmless at 3 processed dates but ~7,600 rows once the 18-month backfill
+   * lands — past PostgREST's ~1000-row default, where it would silently drop
+   * arbitrary dates and hide the best date of loss.
+   *
+   * Falls back to the legacy client-side path if the function is missing (e.g.
+   * the migration hasn't been pasted yet), so the feature degrades instead of
+   * breaking.
+   */
+  static async getStormsForPointRpc(
+    lat: number,
+    lng: number,
+    radiusMiles: number = 3,
+  ): Promise<StormHit[]> {
+    const { data, error } = await supabase.rpc('storms_for_point', {
+      p_lat: lat,
+      p_lng: lng,
+      p_radius: radiusMiles,
+    });
+
+    if (error) {
+      console.warn('[HailHistory] storms_for_point RPC unavailable, falling back:', error.message);
+      return this.getStormsForPoint(lat, lng, radiusMiles);
+    }
+
+    return (data ?? []).map((r: any) => ({
+      date: r.date,
+      maxSizeInches: r.max_size_inches,
+      nearestMiles: r.nearest_miles,
+    }));
+  }
+
+  /**
    * Every uploaded storm with a MESH point within radiusMiles of (lat, lng),
    * newest first. THROWS on query failure — callers must render an explicit
    * error state (never an empty list that reads as "no storms").

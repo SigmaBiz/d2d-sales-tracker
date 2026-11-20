@@ -15,12 +15,14 @@ import { PlacesService, PlacePrediction } from '../services/placesService';
 interface AddressSearchBarProps {
   onAddressSelect: (address: string, lat: number, lng: number) => void;
   placeholder?: string;
+  /** Render in normal flow instead of floating over the map (Storm Search). */
+  inline?: boolean;
 }
 
 const DEBOUNCE_MS = 300; // Uber-feel; each debounced keystroke = 1 autocomplete request
 const MIN_CHARS = 3;
 
-export default function AddressSearchBar({ onAddressSelect, placeholder = "Search address..." }: AddressSearchBarProps) {
+export default function AddressSearchBar({ onAddressSelect, placeholder = "Search address...", inline = false }: AddressSearchBarProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [predictions, setPredictions] = useState<PlacePrediction[]>([]);
   const [isSearching, setIsSearching] = useState(false);
@@ -92,7 +94,7 @@ export default function AddressSearchBar({ onAddressSelect, placeholder = "Searc
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, inline && styles.containerInline]}>
       <View style={styles.searchBar}>
         <Ionicons name="search" size={20} color="#6b7280" style={styles.searchIcon} />
         <TextInput
@@ -160,6 +162,15 @@ const styles = StyleSheet.create({
     left: 16,
     right: 16,
     zIndex: 1000,
+  },
+  /** In-flow variant for Storm Search — same bar, no map overlay positioning. */
+  containerInline: {
+    position: 'relative',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 1,
+    marginBottom: 8,
   },
   searchBar: {
     flexDirection: 'row',

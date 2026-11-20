@@ -16,6 +16,12 @@ import { WeatherHistoryService, HistoricalStormEvent } from '../services/weather
 import { MRMSService } from '../services/mrmsService';
 import { SupabaseService } from '../services/supabaseService';
 import { supabase } from '../services/supabaseClient';
+import AddressSearchBar from '../components/AddressSearchBar';
+import { HailHistoryService } from '../services/hailHistoryService';
+import {
+  rankStormsForAddress, AddressStormReport, formatStormDate as fmtPickDate,
+  CONTEXT_RADIUS_MILES, DIRECT_HIT_MILES,
+} from '../utils/stormPicks';
 
 interface AvailableStorm {
   date: string;            // YYYY-MM-DD (Postgres DATE comes back as a string)
@@ -34,7 +40,14 @@ export default function StormSearchScreen({ navigation }: any) {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [searchResults, setSearchResults] = useState<HistoricalStormEvent[]>([]);
   const [loading, setLoading] = useState(false);
-  const [searchType, setSearchType] = useState<'location' | 'date' | 'recent'>('recent');
+  const [searchType, setSearchType] = useState<'address' | 'date' | 'recent'>('address');
+
+  // Address → ranked date-of-loss picks. The inbound-call path: you have an
+  // address, you need to know which storm to file.
+  const [addressReport, setAddressReport] = useState<AddressStormReport | null>(null);
+  const [addressLabel, setAddressLabel] = useState<string | null>(null);
+  const [addressLoading, setAddressLoading] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
 
   // Available storm maps (live from hail_grid_dates) + owner process-storm flow
   const [availableStorms, setAvailableStorms] = useState<AvailableStorm[] | null>(null);
@@ -101,12 +114,36 @@ export default function StormSearchScreen({ navigation }: any) {
     );
   };
 
-  const handleSearch = async () => {
-    if (searchType === 'location' && !searchLocation.trim()) {
-      Alert.alert('Error', 'Please enter a location, address, or zip code');
-      return;
-    }
+  /**
+   * Load a date's swath on the map. Reuses the swath_ready auto-load path —
+   * RealMapScreen reads pendingSwathDate on focus and loads it itself —
+   * identical to the Available Storm Maps rows below.
+   */
+  const loadSwathForDate = (date: string) => {
+    (global as any).pendingSwathDate = date;
+    navigation.goBack();
+    navigation.navigate('Main', { screen: 'Map' });
+  };
 
+  const handleAddressPicked = async (address: string, lat: number, lng: number) => {
+    setAddressLabel(address);
+    setAddressError(null);
+    setAddressLoading(true);
+    setAddressReport(null);
+    try {
+      // One query at the context radius; rankStormsForAddress splits direct
+      // hits from near misses so a miss can still report the nearest storm.
+      const hits = await HailHistoryService.getStormsForPointRpc(lat, lng, CONTEXT_RADIUS_MILES);
+      setAddressReport(rankStormsForAddress(hits));
+    } catch (err: any) {
+      // Explicit error — never an empty list that reads as "no hail here".
+      setAddressError(err?.message ?? 'Could not check storm history.');
+    } finally {
+      setAddressLoading(false);
+    }
+  };
+
+  const handleSearch = async () => {
     setLoading(true);
     try {
       let results: HistoricalStormEvent[] = [];
@@ -133,12 +170,11 @@ export default function StormSearchScreen({ navigation }: any) {
           console.log('[StormSearch] Found', results.length, 'results');
           break;
 
-        case 'location':
-          // Search by zip code or address
-          results = await WeatherHistoryService.searchStorms({
-            location: searchLocation
-          });
-          break;
+        // 'address' never reaches here — it resolves through
+        // handleAddressPicked / storms_for_point, not WeatherHistoryService.
+        // The old 'location' case was removed with the stub it called
+        // (searchByLocation string-matched storm names and could never match a
+        // street address or zip).
       }
 
       setSearchResults(results);
@@ -254,6 +290,14 @@ export default function StormSearchScreen({ navigation }: any) {
       {/* Search Type Selector */}
       <View style={styles.searchTypeContainer}>
         <TouchableOpacity
+          style={[styles.typeButton, searchType === 'address' && styles.typeButtonActive]}
+          onPress={() => setSearchType('address')}
+        >
+          <Text style={[styles.typeButtonText, searchType === 'address' && styles.typeButtonTextActive]}>
+            By Address
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
           style={[styles.typeButton, searchType === 'recent' && styles.typeButtonActive]}
           onPress={() => setSearchType('recent')}
         >
@@ -269,17 +313,21 @@ export default function StormSearchScreen({ navigation }: any) {
             Specific Date
           </Text>
         </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.typeButton, searchType === 'location' && styles.typeButtonActive]}
-          onPress={() => setSearchType('location')}
-        >
-          <Text style={[styles.typeButtonText, searchType === 'location' && styles.typeButtonTextActive]}>
-            By Location
-          </Text>
-        </TouchableOpacity>
+
       </View>
 
-      {/* Location Input */}
+      {/* Address mode — the inbound-call path. Reuses the map's Google Places
+          bar (inline variant) so there is one autocomplete implementation. */}
+      {searchType === 'address' && (
+        <AddressSearchBar
+          inline
+          placeholder="Enter the caller's address..."
+          onAddressSelect={handleAddressPicked}
+        />
+      )}
+
+      {/* Free-text location box — only for the non-address modes */}
+      {searchType !== 'address' && (
       <View style={styles.inputContainer}>
         <Ionicons name="location" size={20} color="#6b7280" style={styles.inputIcon} />
         <TextInput
@@ -290,6 +338,7 @@ export default function StormSearchScreen({ navigation }: any) {
           placeholderTextColor="#9ca3af"
         />
       </View>
+      )}
 
       {/* Date Picker for specific date search */}
       {searchType === 'date' && (
@@ -339,7 +388,90 @@ export default function StormSearchScreen({ navigation }: any) {
         />
       )}
 
-      {/* Search Button */}
+      {/* ── Address results: ranked date-of-loss picks ───────────────── */}
+      {searchType === 'address' && addressLoading && (
+        <View style={styles.addrLoading}>
+          <ActivityIndicator color="#1e40af" />
+          <Text style={styles.addrLoadingText}>Checking storm history…</Text>
+        </View>
+      )}
+
+      {searchType === 'address' && addressError && (
+        <View style={styles.addrErrorBox}>
+          <Text style={styles.addrErrorText}>⚠️ {addressError}</Text>
+        </View>
+      )}
+
+      {searchType === 'address' && addressReport && !addressLoading && (
+        <View style={styles.addrResults}>
+          <Text style={styles.addrHeading} numberOfLines={2}>📍 {addressLabel}</Text>
+
+          {addressReport.picks.length > 0 ? (
+            <>
+              <Text style={styles.addrSub}>
+                RECOMMENDED DATE OF LOSS · {addressReport.directHits.length} storm
+                {addressReport.directHits.length === 1 ? '' : 's'} hit this address
+              </Text>
+              {addressReport.picks.map((p, i) => (
+                <TouchableOpacity
+                  key={p.date}
+                  style={[styles.pickCard, i === 0 && styles.pickCardLead]}
+                  onPress={() => loadSwathForDate(p.date)}
+                >
+                  <View style={styles.pickTop}>
+                    <Text style={[styles.pickDate, i === 0 && styles.pickDateLead]}>
+                      {fmtPickDate(p.date)}
+                    </Text>
+                    <View style={[styles.pickBadge, i === 0 && styles.pickBadgeLead]}>
+                      <Text style={[styles.pickBadgeText, i === 0 && styles.pickBadgeTextLead]}>
+                        {p.windowLabel}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.pickSize}>
+                    {p.maxSizeInches.toFixed(2)}" hail · {p.nearestMiles < 0.1 ? 'directly overhead' : `${p.nearestMiles.toFixed(2)} mi away`}
+                  </Text>
+                  <Text style={styles.pickWhy}>{p.why}</Text>
+                </TouchableOpacity>
+              ))}
+            </>
+          ) : (
+            <View style={styles.missBox}>
+              <Text style={styles.missTitle}>No direct hits on this address</Text>
+              <Text style={styles.missBody}>
+                {addressReport.nearestMiss
+                  ? `Nearest hail was ${addressReport.nearestMiss.nearestMiles.toFixed(1)} mi away on ${fmtPickDate(addressReport.nearestMiss.date)} (${addressReport.nearestMiss.maxSizeInches.toFixed(2)}").`
+                  : `No hail found within ${CONTEXT_RADIUS_MILES} miles in the processed storm history.`}
+              </Text>
+              <Text style={styles.missNote}>
+                "Direct hit" means within {DIRECT_HIT_MILES} mi — under the swath itself.
+              </Text>
+            </View>
+          )}
+
+          {addressReport.all.length > addressReport.picks.length && (
+            <>
+              <Text style={[styles.addrSub, { marginTop: 14 }]}>ALL STORMS NEARBY</Text>
+              {addressReport.all.map(st => (
+                <TouchableOpacity
+                  key={st.date}
+                  style={styles.allRow}
+                  onPress={() => loadSwathForDate(st.date)}
+                >
+                  <Text style={styles.allDate}>{fmtPickDate(st.date)}</Text>
+                  <Text style={styles.allMeta}>
+                    {st.maxSizeInches.toFixed(2)}"  ·  {st.nearestMiles.toFixed(2)} mi
+                    {st.direct ? '  ·  under swath' : ''}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </>
+          )}
+        </View>
+      )}
+
+      {/* Search Button — not used by address mode (results are live) */}
+      {searchType !== 'address' && (
       <TouchableOpacity
         style={[styles.searchButton, loading && styles.searchButtonDisabled]}
         onPress={handleSearch}
@@ -354,6 +486,7 @@ export default function StormSearchScreen({ navigation }: any) {
           </>
         )}
       </TouchableOpacity>
+      )}
 
       {/* Search Results */}
       {searchResults.length > 0 && (
@@ -755,6 +888,48 @@ const styles = StyleSheet.create({
     color: '#dc2626',
     fontWeight: '500',
   },
+  addrLoading: { flexDirection: 'row', alignItems: 'center', gap: 8, padding: 16 },
+  addrLoadingText: { fontSize: 14, color: '#6b7280' },
+  addrErrorBox: {
+    backgroundColor: '#fef2f2', borderRadius: 10, padding: 14, marginHorizontal: 16,
+    borderWidth: 1, borderColor: '#fecaca',
+  },
+  addrErrorText: { fontSize: 13, color: '#b91c1c' },
+  addrResults: { paddingHorizontal: 16, paddingTop: 4 },
+  addrHeading: { fontSize: 15, fontWeight: '700', color: '#111827', marginBottom: 10 },
+  addrSub: {
+    fontSize: 10, fontWeight: '800', color: '#6b7280',
+    letterSpacing: 0.6, marginBottom: 8,
+  },
+  pickCard: {
+    backgroundColor: 'white', borderRadius: 12, padding: 14, marginBottom: 10,
+    borderWidth: 1, borderColor: '#e5e7eb',
+  },
+  pickCardLead: { borderColor: '#1e40af', borderWidth: 2, backgroundColor: '#eff6ff' },
+  pickTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  pickDate: { fontSize: 16, fontWeight: '700', color: '#111827' },
+  pickDateLead: { color: '#1e40af', fontSize: 17, fontWeight: '800' },
+  pickBadge: {
+    backgroundColor: '#f3f4f6', borderRadius: 10, paddingHorizontal: 9, paddingVertical: 3,
+  },
+  pickBadgeLead: { backgroundColor: '#1e40af' },
+  pickBadgeText: { fontSize: 10, fontWeight: '800', color: '#6b7280' },
+  pickBadgeTextLead: { color: 'white' },
+  pickSize: { fontSize: 14, color: '#374151', marginTop: 6, fontWeight: '600' },
+  pickWhy: { fontSize: 11, color: '#6b7280', marginTop: 4, fontStyle: 'italic' },
+  missBox: {
+    backgroundColor: '#fffbeb', borderRadius: 12, padding: 14,
+    borderWidth: 1, borderColor: '#fcd34d',
+  },
+  missTitle: { fontSize: 14, fontWeight: '700', color: '#92400e' },
+  missBody: { fontSize: 13, color: '#78350f', marginTop: 6, lineHeight: 19 },
+  missNote: { fontSize: 10, color: '#a16207', marginTop: 8 },
+  allRow: {
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#e5e7eb',
+  },
+  allDate: { fontSize: 13, fontWeight: '600', color: '#111827' },
+  allMeta: { fontSize: 12, color: '#6b7280' },
   significantDateButton: {
     backgroundColor: '#f3f4f6',
     padding: 12,
