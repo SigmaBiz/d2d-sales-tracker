@@ -92,9 +92,33 @@ jobs:
             YYYY="${NEXT_DATE:0:4}"
             MM="${NEXT_DATE:4:2}"
             DD="${NEXT_DATE:6:2}"
-            IOWA_URL="https://mtarchive.geol.iastate.edu/${YYYY}/${MM}/${DD}/mrms/ncep/MESH_Max_1440min/MESH_Max_1440min_00.50_${NEXT_DATE}-000000.grib2.gz"
-            echo "Trying Iowa State: $IOWA_URL"
-            curl -fL -o /tmp/mesh.grib2.gz "$IOWA_URL"
+            IOWA_DIR="https://mtarchive.geol.iastate.edu/${YYYY}/${MM}/${DD}/mrms/ncep/MESH_Max_1440min/"
+
+            # LIST the directory rather than guessing a filename. The archive's
+            # convention changed over time and a hard-coded name 404s on older
+            # dates (found 2026-11-23, 53 failed backfill runs):
+            #   2021: MRMS_Max_1440min_00.50_<date>-120000.grib2.gz  (~4 files/day)
+            #   2023+: MESH_Max_1440min_00.50_<date>-000000.grib2.gz (96 files/day)
+            # Both prefixes accepted. Prefer the 00:00Z file when present so
+            # every date that already processed keeps producing identical
+            # output; otherwise take the earliest available that day.
+            IOWA_LIST=$(curl -sL --max-time 60 "$IOWA_DIR")
+            IOWA_FILE=$(echo "$IOWA_LIST" \
+              | grep -oE "(MESH|MRMS)_Max_1440min_00\.50_${NEXT_DATE}-[0-9]{6}\.grib2\.gz" \
+              | sort -u | grep -- "-000000" | head -1)
+            if [ -z "$IOWA_FILE" ]; then
+              IOWA_FILE=$(echo "$IOWA_LIST" \
+                | grep -oE "(MESH|MRMS)_Max_1440min_00\.50_${NEXT_DATE}-[0-9]{6}\.grib2\.gz" \
+                | sort -u | head -1)
+            fi
+
+            if [ -z "$IOWA_FILE" ]; then
+              echo "::error::No MESH/MRMS 24h-max file for ${NEXT_DATE} in the Iowa archive. Listed: $(echo "$IOWA_LIST" | grep -coE '\.grib2\.gz') grib2 files."
+              exit 1
+            fi
+
+            echo "Trying Iowa State: ${IOWA_DIR}${IOWA_FILE}"
+            curl -fL -o /tmp/mesh.grib2.gz "${IOWA_DIR}${IOWA_FILE}"
           else
             echo "SOURCE=noaa-realtime"
             echo "Found NOAA file: ${LATEST_FILE}"
