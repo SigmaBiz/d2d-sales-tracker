@@ -141,6 +141,9 @@ export interface Knock {
   date_of_loss?: string;     // YYYY-MM-DD storm/campaign date governing the cycle
   appointment_at?: string;   // ISO — current scheduled inspection time (scheduled flow)
   year_built?: number; // property year built (from Redfin/manual entry)
+  /** Year the ROOF was last replaced. Distinct from year_built on purpose —
+   *  roofs get replaced, so house age is only an estimate of roof age. */
+  roof_replaced_year?: number;
   sqft?: number;       // property square footage (from Redfin/manual entry)
   history?: Array<{
     previous_label: KnockOutcome;

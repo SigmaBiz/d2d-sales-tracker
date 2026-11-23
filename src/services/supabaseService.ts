@@ -967,7 +967,7 @@ export class SupabaseService {
 
   static async updateKnockProperty(
     knockId: string,
-    data: { year_built?: number; sqft?: number }
+    data: { year_built?: number; sqft?: number; roof_replaced_year?: number }
   ): Promise<void> {
     if (!this.userId) throw new Error('Not authenticated');
 
@@ -976,6 +976,7 @@ export class SupabaseService {
       .update({
         year_built: data.year_built ?? null,
         sqft: data.sqft ?? null,
+        roof_replaced_year: data.roof_replaced_year ?? null,
       })
       .eq('id', knockId)
       .eq('user_id', this.userId);
@@ -1092,6 +1093,7 @@ export class SupabaseService {
       knocked_at: new Date(row.knocked_at),
       syncStatus: 'synced',
       year_built: row.year_built ?? undefined,
+      roof_replaced_year: row.roof_replaced_year ?? undefined,
       sqft: row.sqft ?? undefined,
       service_type: row.service_type ?? undefined,
       status: row.status ?? undefined,

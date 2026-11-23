@@ -29,6 +29,10 @@ import StarRating from '../components/StarRating';
 import { openConfirmationDraft } from '../services/appointmentEmail';
 import SlotPicker, { Slot } from '../components/SlotPicker';
 import { canApplyLabel, blockedReasons } from '../utils/labelRules';
+import { HailHistoryService } from '../services/hailHistoryService';
+import { computeAddressStats, summarizeStats, AddressHailStats } from '../utils/addressStats';
+import { assessDamage, deriveRoofAge, BAND_LABEL, BAND_COLOR, DamageAssessment } from '../utils/damageScore';
+import { CONTEXT_RADIUS_MILES } from '../utils/stormPicks';
 import { DoorTimerService } from '../services/doorTimerService';
 import {
   remainingShiftMinutes, doorBudgetMinutes, paceBand, PACE_COLOR,
@@ -120,6 +124,7 @@ export default function RealMapScreen({ navigation }: any) {
   const [propertyFormVisible, setPropertyFormVisible] = useState(false);
   const [propertyYearBuilt, setPropertyYearBuilt] = useState('');
   const [propertySqft, setPropertySqft] = useState('');
+  const [propertyRoofYear, setPropertyRoofYear] = useState(''); // roof, not house
   const [savingProperty, setSavingProperty] = useState(false);
 
   // Unified creation sheet — address resolved async on map tap
@@ -147,6 +152,9 @@ export default function RealMapScreen({ navigation }: any) {
   // Unsynced knock count. Surfaced because silent sync is how data loss stays
   // invisible — the owner should be able to SEE that everything uploaded.
   const [pendingSync, setPendingSync] = useState(0);
+  // Per-door intelligence: observed hail history + damage band for the open door.
+  const [doorStats, setDoorStats] = useState<AddressHailStats | null>(null);
+  const [doorDamage, setDoorDamage] = useState<DamageAssessment | null>(null);
   // Re-renders the pace readout as the shift burns down (cosmetic only).
   const [paceTick, setPaceTick] = useState(0);
 
@@ -439,7 +447,7 @@ export default function RealMapScreen({ navigation }: any) {
     setPickerNotes(''); setPickerRating(null);
     setSelectedLabel(null);
     setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-    setPropertyYearBuilt(''); setPropertySqft('');
+    setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear('');
     setPingOwnerSent(false);
     setPendingAddress(undefined);
     setPickerTab('knock');
@@ -462,6 +470,23 @@ export default function RealMapScreen({ navigation }: any) {
     setContactFormVisible(false);
     setDetailVisible(true);
     setDetailLoading(true);
+    // Hail history + damage band for this door. Uses the SAME read path as the
+    // address search so the two can never disagree about the same point.
+    setDoorStats(null); setDoorDamage(null);
+    HailHistoryService.getStormsForPointRpc(knock.latitude, knock.longitude, CONTEXT_RADIUS_MILES)
+      .then(hits => {
+        const stats = computeAddressStats(hits);
+        setDoorStats(stats);
+        const roof = deriveRoofAge(knock.roof_replaced_year, knock.year_built);
+        setDoorDamage(assessDamage({
+          maxSizeInches: stats.maxSizeInches,
+          roofAgeYears: roof.years,
+          roofAgeIsEstimate: roof.isEstimate,
+          markedNewRoof: knock.label === 'new_roof',
+        }));
+      })
+      .catch(err => console.warn('[Map] door stats failed:', err?.message));
+
     const [history, contacts] = await Promise.all([
       SupabaseService.getKnockHistory(knock.id),
       SupabaseService.getContactsForKnock(knock.id),
@@ -547,7 +572,7 @@ export default function RealMapScreen({ navigation }: any) {
       setSelectedLabel(null);
       setPickerNotes(''); setPickerRating(null);
       setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-      setPropertyYearBuilt(''); setPropertySqft('');
+      setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear('');
       setPingOwnerSent(false);
       await loadKnocks();
     } catch (err) {
@@ -630,7 +655,7 @@ export default function RealMapScreen({ navigation }: any) {
       setSelectedLabel(null);
       setPickerNotes(''); setPickerRating(null);
       setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-      setPropertyYearBuilt(''); setPropertySqft('');
+      setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear('');
       setPingOwnerSent(false);
       setServiceType('live'); setApptDate(null);
       setApptSlot(null); setSlotsUnavailable(false);
@@ -851,10 +876,11 @@ export default function RealMapScreen({ navigation }: any) {
             insurance_carrier: contactInsurance || undefined,
           });
         }
-        if (propertyYearBuilt || propertySqft) {
+        if (propertyYearBuilt || propertySqft || propertyRoofYear) {
           await SupabaseService.updateKnockProperty(pendingKnock.id, {
             year_built: propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined,
             sqft: propertySqft ? parseInt(propertySqft, 10) : undefined,
+            roof_replaced_year: propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined,
           });
         }
       } else {
@@ -882,10 +908,11 @@ export default function RealMapScreen({ navigation }: any) {
                   insurance_carrier: contactInsurance || undefined,
                 }
               : undefined,
-            property: (propertyYearBuilt || propertySqft)
+            property: (propertyYearBuilt || propertySqft || propertyRoofYear)
               ? {
                   year_built: propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined,
                   sqft: propertySqft ? parseInt(propertySqft, 10) : undefined,
+                  roof_replaced_year: propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined,
                 }
               : undefined,
           },
@@ -904,7 +931,7 @@ export default function RealMapScreen({ navigation }: any) {
       setSelectedLabel(null);
       setPickerNotes(''); setPickerRating(null);
       setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-      setPropertyYearBuilt(''); setPropertySqft('');
+      setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear('');
       setPingOwnerSent(false);
       await loadKnocks();
     } catch (err) {
@@ -1539,13 +1566,24 @@ export default function RealMapScreen({ navigation }: any) {
                     keyboardType="number-pad"
                   />
                   <TextInput
-                    style={[styles.contactInput, { marginBottom: 8 }]}
+                    style={styles.contactInput}
                     placeholder="Square Footage (e.g. 1840)"
                     placeholderTextColor="#9ca3af"
                     value={propertySqft}
                     onChangeText={setPropertySqft}
                     keyboardType="number-pad"
                   />
+                  <TextInput
+                    style={[styles.contactInput, { marginBottom: 4 }]}
+                    placeholder="Roof last replaced (year)"
+                    placeholderTextColor="#9ca3af"
+                    value={propertyRoofYear}
+                    onChangeText={setPropertyRoofYear}
+                    keyboardType="number-pad"
+                  />
+                  <Text style={styles.roofHint}>
+                    Roof year beats house year for the damage estimate — roofs get replaced.
+                  </Text>
                 </>
               )}
             </ScrollView>
@@ -1666,6 +1704,28 @@ export default function RealMapScreen({ navigation }: any) {
                 {/* Hail history — uploaded storms that hit this address (live lookup) */}
                 <View style={styles.contactSection}>
                   <Text style={styles.historySectionTitle}>Hail History</Text>
+
+                  {doorStats && (
+                    <Text style={styles.doorStatsLine}>{summarizeStats(doorStats)}</Text>
+                  )}
+
+                  {doorDamage && (
+                    <View style={styles.damageRow}>
+                      <View style={[styles.damagePill, { backgroundColor: BAND_COLOR[doorDamage.band] }]}>
+                        <Text style={styles.damagePillText}>{BAND_LABEL[doorDamage.band]}</Text>
+                      </View>
+                      <Text style={styles.damageReasons} numberOfLines={2}>
+                        {doorDamage.reasons.join(' · ')}
+                      </Text>
+                    </View>
+                  )}
+                  {doorDamage && (
+                    <Text style={styles.damageCaveat}>
+                      Damage likelihood — a targeting aid from recorded hail and roof age, not a
+                      probability or an inspection.
+                    </Text>
+                  )}
+
                   <HailHistoryList
                     lat={detailKnock.latitude}
                     lng={detailKnock.longitude}
@@ -1974,6 +2034,13 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#e5e7eb',
   },
   pendingText: { fontSize: 11, color: '#b45309', textAlign: 'center', fontWeight: '600' },
+  roofHint: { fontSize: 10, color: '#9ca3af', marginBottom: 8, paddingHorizontal: 2 },
+  doorStatsLine: { fontSize: 12, color: '#374151', marginBottom: 8, lineHeight: 17 },
+  damageRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 },
+  damagePill: { borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3 },
+  damagePillText: { color: 'white', fontSize: 11, fontWeight: '800', letterSpacing: 0.4 },
+  damageReasons: { flex: 1, fontSize: 11, color: '#6b7280' },
+  damageCaveat: { fontSize: 9, color: '#9ca3af', marginBottom: 8, fontStyle: 'italic' },
   ratingRow: {
     flexDirection: 'row', alignItems: 'center', gap: 10,
     marginBottom: 8, paddingHorizontal: 2,
