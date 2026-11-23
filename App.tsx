@@ -1,4 +1,6 @@
 import React, { useEffect, useRef } from 'react';
+import { AppState } from 'react-native';
+import NetInfo from '@react-native-community/netinfo';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Notifications from 'expo-notifications';
@@ -14,6 +16,28 @@ import { IntegratedHailIntelligence } from './src/services/integratedHailIntelli
 export default function App() {
   const notificationListener = useRef<Notifications.Subscription | null>(null);
   const responseListener = useRef<Notifications.Subscription | null>(null);
+
+  // Drain the offline knock queue whenever connectivity or foreground returns.
+  // Previously syncOfflineQueue() was reachable from exactly ONE place — inside
+  // the map's loadKnocks — so regaining signal did nothing until you navigated
+  // back to the Map tab. Knocks could sit unsynced for a whole shift.
+  // syncOfflineQueue is self-guarding, so overlapping triggers are harmless.
+  useEffect(() => {
+    const unsubNet = NetInfo.addEventListener(state => {
+      if (state.isConnected) {
+        SupabaseService.syncOfflineQueue().catch(() => {});
+      }
+    });
+    const subApp = AppState.addEventListener('change', next => {
+      if (next === 'active') {
+        SupabaseService.syncOfflineQueue().catch(() => {});
+      }
+    });
+    return () => {
+      unsubNet();
+      subApp.remove();
+    };
+  }, []);
 
   useEffect(() => {
     // Initialize services

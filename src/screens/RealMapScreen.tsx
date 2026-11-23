@@ -144,6 +144,9 @@ export default function RealMapScreen({ navigation }: any) {
   // loadKnocks has populated `knocks` — the focus handler fires before the
   // fetch resolves, so the door usually isn't in state yet.
   const [pendingOpenId, setPendingOpenId] = useState<string | null>(null);
+  // Unsynced knock count. Surfaced because silent sync is how data loss stays
+  // invisible — the owner should be able to SEE that everything uploaded.
+  const [pendingSync, setPendingSync] = useState(0);
   // Re-renders the pace readout as the shift burns down (cosmetic only).
   const [paceTick, setPaceTick] = useState(0);
 
@@ -327,10 +330,16 @@ export default function RealMapScreen({ navigation }: any) {
 
   const loadKnocks = async () => {
     try {
+      // getKnocks now merges queued knocks and falls back to cache, so this
+      // renders with no signal too.
       const data = await SupabaseService.getKnocks();
       setKnocks(data);
-      // Sync any offline queue in background
-      SupabaseService.syncOfflineQueue();
+      setPendingSync(await SupabaseService.pendingCount());
+      // Opportunistic drain; reconnect/foreground listeners in App.tsx cover
+      // the cases where the map is never focused.
+      SupabaseService.syncOfflineQueue()
+        .then(async () => setPendingSync(await SupabaseService.pendingCount()))
+        .catch(() => {});
     } catch (err) {
       console.error('[Map] loadKnocks error:', err);
     }
@@ -514,6 +523,16 @@ export default function RealMapScreen({ navigation }: any) {
           insurance_carrier: contactInsurance || undefined,
         });
       }
+      // Ping needs the knock on the SERVER — it notifies a real person. The
+      // knock itself is already saved locally either way, so a failure here
+      // loses nothing; it just means the ping must wait for signal.
+      if (!(await SupabaseService.ensureKnockSynced(savedKnock.id))) {
+        Alert.alert(
+          'Saved — ping needs signal',
+          'The door is saved on this phone and will upload automatically. Pinging the owner needs a connection; try again once you have service.'
+        );
+        return;
+      }
       const res = await SupabaseService.transitionLead(savedKnock.id, 'ping');
       if (!res.ok) {
         Alert.alert('Ping failed', res.error || 'Could not start live inspection');
@@ -565,6 +584,14 @@ export default function RealMapScreen({ navigation }: any) {
           email: contactEmail.trim() || undefined,
           insurance_carrier: contactInsurance || undefined,
         });
+      }
+      // Same as ping: scheduling notifies someone and books a calendar slot.
+      if (!(await SupabaseService.ensureKnockSynced(savedKnock.id))) {
+        Alert.alert(
+          'Saved — scheduling needs signal',
+          'The door is saved on this phone and will upload automatically. Booking the inspection needs a connection; try again once you have service.'
+        );
+        return;
       }
       const res = await SupabaseService.transitionLead(savedKnock.id, 'schedule', {
         appointmentAt: apptDate.toISOString(),
@@ -832,31 +859,38 @@ export default function RealMapScreen({ navigation }: any) {
         }
       } else {
         // New knock — address already resolved from handleMapPress
-        const savedKnock = await SupabaseService.saveKnock({
-          latitude: pendingCoords.lat,
-          longitude: pendingCoords.lng,
-          address: pendingAddress,
-          label: selectedLabel,
-          notes: pickerNotes || undefined,
-          rating: pickerRating ?? undefined,
-          knocked_at: new Date(),
-          user_id: SupabaseService.getUserId() ?? undefined,
-        });
+        // Contact + property go WITH the knock in one local write. Calling
+        // upsertContact separately would hit a foreign key to `knocks` that
+        // does not exist yet when offline — the knock is local until it syncs.
+        const savedKnock = await SupabaseService.saveKnock(
+          {
+            latitude: pendingCoords.lat,
+            longitude: pendingCoords.lng,
+            address: pendingAddress,
+            label: selectedLabel,
+            notes: pickerNotes || undefined,
+            rating: pickerRating ?? undefined,
+            knocked_at: new Date(),
+            user_id: SupabaseService.getUserId() ?? undefined,
+          },
+          {
+            contact: (contactName || contactPhone || contactEmail || contactInsurance)
+              ? {
+                  name: contactName || undefined,
+                  phone: toE164(contactPhone) ?? (contactPhone || undefined),
+                  email: contactEmail.trim() || undefined,
+                  insurance_carrier: contactInsurance || undefined,
+                }
+              : undefined,
+            property: (propertyYearBuilt || propertySqft)
+              ? {
+                  year_built: propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined,
+                  sqft: propertySqft ? parseInt(propertySqft, 10) : undefined,
+                }
+              : undefined,
+          },
+        );
         savedKnockId = savedKnock.id;
-        if (contactName || contactPhone || contactEmail || contactInsurance) {
-          await SupabaseService.upsertContact(savedKnock.id, {
-            name: contactName || undefined,
-            phone: toE164(contactPhone) ?? (contactPhone || undefined),
-            email: contactEmail.trim() || undefined,
-            insurance_carrier: contactInsurance || undefined,
-          });
-        }
-        if (propertyYearBuilt || propertySqft) {
-          await SupabaseService.updateKnockProperty(savedKnock.id, {
-            year_built: propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined,
-            sqft: propertySqft ? parseInt(propertySqft, 10) : undefined,
-          });
-        }
       }
 
       // Close knock session (non-blocking) — only releases on a successful save,
@@ -1021,6 +1055,14 @@ export default function RealMapScreen({ navigation }: any) {
             <Text style={styles.paceTapHint}>  ✎</Text>
           </Text>
         </TouchableOpacity>
+
+        {pendingSync > 0 && (
+          <View style={styles.pendingRow}>
+            <Text style={styles.pendingText}>
+              ⏳ {pendingSync} knock{pendingSync === 1 ? '' : 's'} waiting to upload — saved on this phone
+            </Text>
+          </View>
+        )}
       </View>
 
       {/* Address search */}
@@ -1927,6 +1969,11 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   statsRow: { flexDirection: 'row', alignItems: 'center' },
+  pendingRow: {
+    marginTop: 6, marginHorizontal: 12, paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#e5e7eb',
+  },
+  pendingText: { fontSize: 11, color: '#b45309', textAlign: 'center', fontWeight: '600' },
   ratingRow: {
     flexDirection: 'row', alignItems: 'center', gap: 10,
     marginBottom: 8, paddingHorizontal: 2,

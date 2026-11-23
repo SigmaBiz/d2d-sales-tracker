@@ -12,8 +12,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { supabase, SupabaseKnock, SupabaseKnockHistory, SupabaseContact } from './supabaseClient';
 import { Knock, KnockContact, KnockOutcome, AppNotification } from '../types';
+import {
+  newKnockId, mergeKnocks, removeSynced, reviveKnocks, capCache,
+  QueuedKnock, normalizeQueue,
+} from '../utils/localKnocks';
 
 const OFFLINE_QUEUE_KEY = '@knock_offline_queue';
+const KNOCKS_CACHE_KEY = '@knocks_cache';
 const TEAM_ID_KEY = '@team_id';
 const TEAM_SETUP_DONE_KEY = '@team_setup_done';
 const MAX_HISTORY_PER_KNOCK = 10;
@@ -605,11 +610,57 @@ export class SupabaseService {
    * Save a new knock. If online, writes directly to Supabase.
    * If offline, queues locally and syncs when connection returns.
    */
-  static async saveKnock(knock: Omit<Knock, 'id' | 'syncStatus'>): Promise<Knock> {
-    const net = await NetInfo.fetch();
+  /**
+   * Save a knock. ALWAYS writes locally first, then syncs in the background.
+   *
+   * Deliberately does NOT consult NetInfo. The previous version branched on
+   * connectivity and the online branch had no fallback — `if (error) throw` —
+   * so a door with BAD signal (timeout, one bar, a Supabase hiccup) lost the
+   * knock entirely, while a door with NO signal queued correctly. Bad signal is
+   * the normal field condition, so that was the common case failing.
+   *
+   * Returns immediately after the local write: the UI must never wait on the
+   * network while someone is standing at a door.
+   */
+  static async saveKnock(
+    knock: Omit<Knock, 'id' | 'syncStatus'>,
+    extras?: QueuedKnock['contact'] extends infer C ? {
+      contact?: QueuedKnock['contact'];
+      property?: QueuedKnock['property'];
+    } : never,
+  ): Promise<Knock> {
+    const local: Knock = {
+      ...knock,
+      id: newKnockId(),            // client id ⇒ sync is idempotent
+      user_id: knock.user_id ?? this.userId ?? undefined,
+      date_of_loss: knock.date_of_loss ?? this.defaultDateOfLoss ?? undefined,
+      syncStatus: 'pending',
+    };
 
-    const row: SupabaseKnock = {
-      user_id: this.userId ?? undefined,
+    // Contact + property ride WITH the knock: contacts has an FK to knocks, so
+    // writing them separately would fail offline. Sync applies them in order.
+    await this.addToOfflineQueue({
+      knock: local,
+      contact: extras?.contact,
+      property: extras?.property,
+    });
+
+    // Fire-and-forget. Failure is fine — the knock is already durable locally
+    // and every drain trigger will retry it.
+    this.syncOfflineQueue().catch(err =>
+      console.warn('[Supabase] background sync after save failed:', err?.message)
+    );
+
+    return local;
+  }
+
+  /** Row shape for an insert/upsert. Single builder so the offline and online
+   *  paths can never drift (adding a column to only one is this codebase's
+   *  standing trap — it is how an offline-saved rating would vanish). */
+  private static toRow(knock: Knock): SupabaseKnock {
+    return {
+      id: knock.id,
+      user_id: knock.user_id ?? this.userId ?? undefined,
       team_id: this.teamId ?? undefined,
       address: knock.address,
       latitude: knock.latitude,
@@ -619,35 +670,14 @@ export class SupabaseService {
       rating: knock.rating,
       photo_url: knock.photo_url,
       storm_date: knock.storm_date,
-      knocked_at: knock.knocked_at.toISOString(),
+      knocked_at: knock.knocked_at instanceof Date
+        ? knock.knocked_at.toISOString()
+        : knock.knocked_at,
       service_type: knock.service_type,
       status: knock.status,
       cycle_number: knock.cycle_number,
-      // Stamp with the team's active campaign date if the caller didn't supply one.
-      date_of_loss: knock.date_of_loss ?? this.defaultDateOfLoss ?? undefined,
+      date_of_loss: knock.date_of_loss,
     };
-
-    if (net.isConnected && this.userId) {
-      const { data, error } = await supabase
-        .from('knocks')
-        .insert(row)
-        .select()
-        .single();
-
-      if (error) throw error;
-
-      return this.rowToKnock(data);
-    }
-
-    // Offline — queue locally
-    const localId = `local_${Date.now()}`;
-    const localKnock: Knock = {
-      ...knock,
-      id: localId,
-      syncStatus: 'pending',
-    };
-    await this.addToOfflineQueue(localKnock);
-    return localKnock;
   }
 
   /**
@@ -693,8 +723,19 @@ export class SupabaseService {
    * date-bounded analytics queries — the limit rises to 5000 because a
    * month+trend window at goal pace exceeds the default 2000 cap.
    */
+  /**
+   * Knocks for display: server rows ∪ queued local knocks.
+   *
+   * Three behaviours the previous server-only version lacked:
+   *  - queued knocks appear as pins (otherwise you re-knock a door you just did)
+   *  - a failed fetch falls back to the last cached result, so the map still
+   *    renders with no signal instead of going blank
+   *  - the cache is refreshed on every successful fetch
+   */
   static async getKnocks(since?: Date): Promise<Knock[]> {
     if (!this.userId) return [];
+
+    const pending = await this.getPendingKnocks();
 
     let query = supabase
       .from('knocks')
@@ -706,12 +747,35 @@ export class SupabaseService {
     const { data, error } = await query;
 
     if (error) {
-      console.error('[Supabase] getKnocks error:', error);
-      return [];
+      // Offline or server trouble — serve the cache rather than an empty map.
+      console.warn('[Supabase] getKnocks failed, using cache:', error.message);
+      const cached = await this.getCachedKnocks();
+      return mergeKnocks(cached, pending);
     }
 
-    return data.map(this.rowToKnock);
+    const server = data.map(this.rowToKnock);
+    await this.setCachedKnocks(server);
+    return mergeKnocks(server, pending);
   }
+
+  private static async getCachedKnocks(): Promise<Knock[]> {
+    try {
+      const raw = await AsyncStorage.getItem(KNOCKS_CACHE_KEY);
+      return raw ? reviveKnocks(JSON.parse(raw)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private static async setCachedKnocks(knocks: Knock[]): Promise<void> {
+    try {
+      await AsyncStorage.setItem(KNOCKS_CACHE_KEY, JSON.stringify(capCache(knocks)));
+    } catch (err: any) {
+      // Non-fatal: a full cache must never break the live path.
+      console.warn('[Supabase] could not cache knocks:', err?.message);
+    }
+  }
+
 
   static async getKnocksForArea(
     north: number, south: number, east: number, west: number
@@ -921,51 +985,95 @@ export class SupabaseService {
 
   // ── Offline Queue ───────────────────────────────────────────────────────────
 
+  /**
+   * Push queued knocks to Supabase. Safe to call from anywhere, any number of
+   * times — the in-flight guard collapses concurrent calls, because reconnect,
+   * foreground and map-focus can all fire within the same second.
+   */
+  private static syncing = false;
+
   static async syncOfflineQueue(): Promise<{ synced: number; failed: number }> {
-    const net = await NetInfo.fetch();
-    if (!net.isConnected || !this.userId) return { synced: 0, failed: 0 };
+    if (this.syncing) return { synced: 0, failed: 0 };
+    if (!this.userId) return { synced: 0, failed: 0 };
 
     const queue = await this.getOfflineQueue();
     if (queue.length === 0) return { synced: 0, failed: 0 };
 
-    let synced = 0;
+    this.syncing = true;
+    const syncedIds: string[] = [];
     let failed = 0;
-    const remaining: Knock[] = [];
 
-    for (const knock of queue) {
-      try {
-        const row: SupabaseKnock = {
-          user_id: this.userId,
-          address: knock.address,
-          latitude: knock.latitude,
-          longitude: knock.longitude,
-          label: knock.label,
-          notes: knock.notes,
-          rating: knock.rating,
-          photo_url: knock.photo_url,
-          storm_date: knock.storm_date,
-          knocked_at: knock.knocked_at instanceof Date
-            ? knock.knocked_at.toISOString()
-            : knock.knocked_at,
-          service_type: knock.service_type,
-          status: knock.status,
-          cycle_number: knock.cycle_number,
-          date_of_loss: knock.date_of_loss,
-        };
+    try {
+      for (const entry of queue) {
+        const { knock, contact, property } = entry;
+        try {
+          // UPSERT, not insert: the client-generated id makes a retry
+          // idempotent. Previously an insert that COMMITTED but whose response
+          // was lost got re-queued and inserted again — the duplicate-lead bug.
+          const { error } = await supabase
+            .from('knocks')
+            .upsert(this.toRow(knock), { onConflict: 'id' });
+          if (error) throw error;
 
-        const { error } = await supabase.from('knocks').insert(row);
-        if (error) throw error;
-        synced++;
-      } catch {
-        failed++;
-        remaining.push(knock);
+          // Follow-ups ONLY after the knock exists — contacts has an FK to
+          // knocks. They are best-effort: the knock itself is the field work,
+          // and re-queueing the whole entry over a failed contact write would
+          // risk duplicating nothing but churn.
+          if (contact) {
+            await this.upsertContact(knock.id, contact).catch((e: any) =>
+              console.warn(`[Supabase] contact sync failed for ${knock.id}:`, e?.message)
+            );
+          }
+          if (property) {
+            await this.updateKnockProperty(knock.id, property).catch((e: any) =>
+              console.warn(`[Supabase] property sync failed for ${knock.id}:`, e?.message)
+            );
+          }
+
+          syncedIds.push(knock.id);
+        } catch (err: any) {
+          failed++;
+          console.warn(`[Supabase] sync failed for ${knock.id}:`, err?.message);
+        }
       }
+
+      // Re-read rather than reusing `queue` — a knock saved while this loop ran
+      // would otherwise be dropped.
+      const current = await this.getOfflineQueue();
+      const done = new Set(syncedIds);
+      await AsyncStorage.setItem(
+        OFFLINE_QUEUE_KEY,
+        JSON.stringify(current.filter(e => !done.has(e.knock.id)))
+      );
+    } finally {
+      this.syncing = false;
     }
 
-    await AsyncStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(remaining));
-    console.log(`[Supabase] Synced ${synced} offline knocks, ${failed} failed`);
-    return { synced, failed };
+    if (syncedIds.length || failed) {
+      console.log(`[Supabase] Synced ${syncedIds.length} knocks, ${failed} failed`);
+    }
+    return { synced: syncedIds.length, failed };
   }
+
+  /**
+   * Force this knock to the server NOW and report whether it made it.
+   *
+   * For flows that genuinely cannot work offline — ping and schedule notify a
+   * real person and create calendar events, so they need the knock to exist
+   * server-side before the transition endpoint is called. Everything else
+   * (plain labels, notes, ratings, contacts) stays local-first.
+   */
+  static async ensureKnockSynced(knockId: string): Promise<boolean> {
+    await this.syncOfflineQueue();
+    const stillQueued = (await this.getOfflineQueue()).some(e => e.knock.id === knockId);
+    return !stillQueued;
+  }
+
+  /** How many knocks are waiting to upload — drives the pending badge. */
+  static async pendingCount(): Promise<number> {
+    return (await this.getOfflineQueue()).length;
+  }
+
 
   // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -1009,19 +1117,29 @@ export class SupabaseService {
     await supabase.from('knock_history').delete().in('id', idsToDelete);
   }
 
-  private static async addToOfflineQueue(knock: Knock): Promise<void> {
+  private static async addToOfflineQueue(entry: QueuedKnock): Promise<void> {
     const queue = await this.getOfflineQueue();
-    queue.push(knock);
+    queue.push(entry);
     await AsyncStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
   }
 
-  private static async getOfflineQueue(): Promise<Knock[]> {
+  /**
+   * The pending queue. normalizeQueue revives `knocked_at` (JSON turns it into
+   * a string, and every consumer — date windows, daysAgo, analytics — expects a
+   * Date) AND upgrades legacy bare-Knock entries queued by an older build.
+   */
+  private static async getOfflineQueue(): Promise<QueuedKnock[]> {
     try {
       const raw = await AsyncStorage.getItem(OFFLINE_QUEUE_KEY);
-      return raw ? JSON.parse(raw) : [];
+      return raw ? normalizeQueue(JSON.parse(raw)) : [];
     } catch {
       return [];
     }
+  }
+
+  /** Just the knocks, for merging into the map. */
+  private static async getPendingKnocks(): Promise<Knock[]> {
+    return (await this.getOfflineQueue()).map(q => q.knock);
   }
 
   static async getStorageUsage() {
