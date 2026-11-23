@@ -144,6 +144,8 @@ export interface Knock {
   /** Year the ROOF was last replaced. Distinct from year_built on purpose —
    *  roofs get replaced, so house age is only an estimate of roof age. */
   roof_replaced_year?: number;
+  /** 3tab | architectural | class4 | unknown — drives modelled resistance. */
+  shingle_type?: string;
   sqft?: number;       // property square footage (from Redfin/manual entry)
   history?: Array<{
     previous_label: KnockOutcome;

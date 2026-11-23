@@ -18,6 +18,11 @@
  * what the 🆕 New Roof label records.
  */
 
+import { impactEnergyJoules } from './hailPhysics';
+import {
+  residualResistance, countSubSevere, ShingleType, ResistanceResult,
+} from './roofResistance';
+
 export type DamageBand = 'low' | 'moderate' | 'high' | 'unknown';
 
 export const BAND_LABEL: Record<DamageBand, string> = {
@@ -55,6 +60,118 @@ export interface DamageAssessment {
   reasons: string[];
   /** True when any input was inferred rather than known. */
   hasEstimate: boolean;
+}
+
+// ── Physics-based susceptibility ─────────────────────────────────────────────
+
+export interface SusceptibilityInput {
+  /** Every hail size recorded over this address, inches. */
+  hailSizesInches: number[];
+  roofAgeYears: number | null;
+  roofAgeIsEstimate: boolean;
+  shingleType: ShingleType;
+  markedNewRoof?: boolean;
+}
+
+export interface Susceptibility {
+  /** 0–100. NOT a percentage or a probability — a relative ranking only. */
+  index: number;
+  band: DamageBand;
+  worstInches: number | null;
+  worstJoules: number;
+  resistance: ResistanceResult;
+  subSevereCount: number;
+  /** Hail diameter ÷ modelled resistance diameter. >1 = threshold exceeded. */
+  ratio: number;
+  reasons: string[];
+  hasEstimate: boolean;
+}
+
+/**
+ * Map a DIAMETER ratio → 0–100 index. Exactly at threshold ⇒ 50.
+ *
+ * Deliberately diameter, not energy. Energy scales as D⁴, so energy ratios
+ * explode: a 2.5" stone on an aged 3-tab roof is ~48× the onset ENERGY, which
+ * saturated the index at 100 for anything meaningfully over threshold and
+ * destroyed its ability to rank one door against another — the index's whole
+ * purpose. In diameter space the same case is ~2.6×, which discriminates.
+ * Diameter is also how roofers and adjusters actually talk about hail.
+ *
+ * 1 - 2^(-ratio): ratio 1 → 50, 2 → 75, 3 → 87. Bounded, smooth, no cliff.
+ */
+export function ratioToIndex(diameterRatio: number): number {
+  if (diameterRatio <= 0) return 0;
+  return Math.round(100 * (1 - Math.pow(2, -diameterRatio)));
+}
+
+/**
+ * Physics-informed susceptibility for one address.
+ *
+ * The BAND still comes from the matrix below, not from the index: the matrix
+ * encodes the domain nuance that severe hail on a NEW roof is a worse lead
+ * (already claimed and replaced). The index adds resolution for ranking.
+ *
+ * ⚠️ `index` is NOT a probability. Coefficients are plausible, not calibrated.
+ * See the calibration plan — a percentage requires fitting against recorded
+ * inspection outcomes, which is why damage_observations exists.
+ */
+export function assessSusceptibility(input: SusceptibilityInput): Susceptibility {
+  const sizes = input.hailSizesInches.filter(s => s > 0);
+  const worstInches = sizes.length ? Math.max(...sizes) : null;
+  const worstJoules = worstInches ? impactEnergyJoules(worstInches) : 0;
+  const subSevereCount = countSubSevere(sizes);
+
+  const resistance = residualResistance({
+    shingleType: input.shingleType,
+    roofAgeYears: input.roofAgeYears,
+    subSevereCount,
+  });
+
+  // Diameter ratio, not energy ratio — see ratioToIndex.
+  const ratio = resistance.equivalentInches > 0 && worstInches
+    ? worstInches / resistance.equivalentInches
+    : 0;
+
+  // Band from the matrix — preserves the already-claimed new-roof logic.
+  const base = assessDamage({
+    maxSizeInches: worstInches,
+    roofAgeYears: input.roofAgeYears,
+    roofAgeIsEstimate: input.roofAgeIsEstimate,
+    markedNewRoof: input.markedNewRoof,
+  });
+
+  const reasons: string[] = [];
+  if (worstInches) {
+    // Lead with inches — the unit roofers and adjusters use. Joules second, so
+    // the physics is visible without being the headline.
+    reasons.push(`${worstInches.toFixed(2)}" hail (${worstJoules.toFixed(0)} J)`);
+    reasons.push(`roof holds ~${resistance.equivalentInches.toFixed(2)}"`);
+  } else {
+    reasons.push('no hail on record');
+  }
+  if (input.markedNewRoof) {
+    reasons.push('marked New Roof');
+  } else if (input.roofAgeYears !== null) {
+    reasons.push(`roof ~${Math.round(input.roofAgeYears)} yr${input.roofAgeIsEstimate ? ' (est.)' : ''}`);
+  } else {
+    reasons.push('roof age unknown');
+  }
+  if (resistance.typeAssumed) reasons.push('shingle type assumed');
+  if (subSevereCount > 0) {
+    reasons.push(`${subSevereCount} prior sub-severe impact${subSevereCount === 1 ? '' : 's'}`);
+  }
+
+  return {
+    index: ratioToIndex(ratio),
+    band: base.band,
+    worstInches,
+    worstJoules,
+    resistance,
+    subSevereCount,
+    ratio,
+    reasons,
+    hasEstimate: base.hasEstimate || resistance.typeAssumed,
+  };
 }
 
 type HailTier = 'none' | 'marginal' | 'significant' | 'severe';

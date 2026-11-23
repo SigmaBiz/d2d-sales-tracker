@@ -27,6 +27,7 @@ export interface SupabaseKnock {
   notes?: string;
   rating?: number; // 0–5 in half steps; ranks the Revisit queue
   roof_replaced_year?: number;
+  shingle_type?: string;
   photo_url?: string;
   storm_date?: string; // YYYY-MM-DD
   knocked_at?: string; // ISO timestamptz
