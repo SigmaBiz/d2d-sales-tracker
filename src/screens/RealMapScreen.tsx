@@ -992,8 +992,22 @@ export default function RealMapScreen({ navigation }: any) {
       let savedKnockId: string | undefined;
 
       if (pendingKnock) {
-        // Re-label existing knock
+        // Re-label existing knock.
         savedKnockId = pendingKnock.id;
+
+        // Paint the new label IMMEDIATELY. Previously this waited on the
+        // server write plus the trailing loadKnocks() refetch, so on weak
+        // signal the pin kept its old emoji for seconds — and if the write
+        // failed outright the map never changed at all.
+        const relabelled: Knock = {
+          ...pendingKnock,
+          label: selectedLabel,
+          notes: pickerNotes || undefined,
+          rating: pickerRating ?? undefined,
+        };
+        setKnocks(prev => prev.map(k => (k.id === pendingKnock.id ? relabelled : k)));
+        if (detailKnock?.id === pendingKnock.id) setDetailKnock(relabelled);
+
         await SupabaseService.updateKnockLabel(
           pendingKnock.id, pendingKnock.label, selectedLabel, pickerNotes || undefined
         );
@@ -1068,6 +1082,10 @@ export default function RealMapScreen({ navigation }: any) {
     } catch (err) {
       Alert.alert('Error', 'Failed to save knock. Check your connection.');
       console.error('[Map] saveKnock error:', err);
+      // Reconcile: the relabel above paints optimistically, so a failed write
+      // would otherwise leave the map showing a label the server never got.
+      // Re-reading restores truth (and falls back to cache when offline).
+      loadKnocks().catch(() => {});
     } finally {
       setSavingKnock(false);
     }
