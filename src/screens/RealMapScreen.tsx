@@ -328,6 +328,7 @@ export default function RealMapScreen({ navigation }: any) {
     setKnocks(prev => prev.map(k => (k.id === detailKnock.id ? updated : k)));
 
     const res = await SupabaseService.recordReknock(detailKnock.id, detailKnock.label);
+    setPendingSync(await SupabaseService.pendingCount());
     setReknocking(false);
     setDetailVisible(false);
 
@@ -1257,7 +1258,7 @@ export default function RealMapScreen({ navigation }: any) {
         {pendingSync > 0 && (
           <View style={styles.pendingRow}>
             <Text style={styles.pendingText}>
-              ⏳ {pendingSync} knock{pendingSync === 1 ? '' : 's'} waiting to upload — saved on this phone
+              ⏳ {pendingSync} change{pendingSync === 1 ? '' : 's'} waiting to upload — saved on this phone
             </Text>
           </View>
         )}
