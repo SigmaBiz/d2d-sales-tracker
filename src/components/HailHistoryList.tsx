@@ -22,16 +22,30 @@ function formatStormDate(isoDate: string): string {
   return `${m}/${d}/${y}`;
 }
 
+/**
+ * How many storms to show before "show all".
+ *
+ * This list was written when hail_grid held 3 storm dates. After the 5.5-year
+ * backfill (279 dates) a single OKC address can match dozens, and rendering
+ * them all pushed everything else in the detail sheet off the screen.
+ * Biggest-first, because the worst storm is the one you talk about.
+ */
+const COLLAPSED_COUNT = 4;
+
 export default function HailHistoryList({ lat, lng, onStormLoaded }: HailHistoryListProps) {
   const [hits, setHits] = useState<StormHit[] | null>(null);
   const [lookupError, setLookupError] = useState(false);
   const [loadingDate, setLoadingDate] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
   const fetchHits = useCallback(async () => {
     setLookupError(false);
     setHits(null);
     try {
-      setHits(await HailHistoryService.getStormsForPoint(lat, lng));
+      // RPC path: aggregates in Postgres. The old client-side scan had no
+      // row limit and would silently truncate — harmless at 3 storm dates,
+      // wrong at 279.
+      setHits(await HailHistoryService.getStormsForPointRpc(lat, lng));
     } catch (err) {
       console.error('[HailHistory] lookup failed:', err);
       setLookupError(true);
@@ -83,9 +97,15 @@ export default function HailHistoryList({ lat, lng, onStormLoaded }: HailHistory
       </Text>
     );
   }
+  // Biggest first — the worst storm is the one worth leading with. The list
+  // used to be newest-first, which buried a 3" storm under recent drizzle.
+  const sorted = [...hits].sort((a, b) => b.maxSizeInches - a.maxSizeInches);
+  const shown = expanded ? sorted : sorted.slice(0, COLLAPSED_COUNT);
+  const hiddenCount = sorted.length - shown.length;
+
   return (
     <View>
-      {hits.map(hit => (
+      {shown.map(hit => (
         <TouchableOpacity
           key={hit.date}
           style={styles.row}
@@ -101,11 +121,25 @@ export default function HailHistoryList({ lat, lng, onStormLoaded }: HailHistory
             : <Ionicons name="chevron-forward" size={16} color="#9ca3af" />}
         </TouchableOpacity>
       ))}
+      {hiddenCount > 0 && (
+        <TouchableOpacity style={styles.moreRow} onPress={() => setExpanded(true)}>
+          <Text style={styles.moreText}>
+            Show {hiddenCount} more storm{hiddenCount === 1 ? '' : 's'}
+          </Text>
+        </TouchableOpacity>
+      )}
+      {expanded && sorted.length > COLLAPSED_COUNT && (
+        <TouchableOpacity style={styles.moreRow} onPress={() => setExpanded(false)}>
+          <Text style={styles.moreText}>Show less</Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  moreRow: { paddingVertical: 8, alignItems: 'center' },
+  moreText: { fontSize: 12, color: '#1e40af', fontWeight: '700' },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
