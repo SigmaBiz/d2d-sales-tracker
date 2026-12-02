@@ -131,6 +131,11 @@ export default function RealMapScreen({ navigation }: any) {
   const [propertySqft, setPropertySqft] = useState('');
   const [propertyRoofYear, setPropertyRoofYear] = useState(''); // roof, not house
   const [propertyShingle, setPropertyShingle] = useState<ShingleType>('unknown');
+  // Hail sizes for the door currently being labelled — fetched once when the
+  // sheet opens so the live rating can recompute locally on every keystroke
+  // without hitting the network again.
+  const [pendingHailSizes, setPendingHailSizes] = useState<number[] | null>(null);
+  const [pendingHailLoading, setPendingHailLoading] = useState(false);
   const [savingProperty, setSavingProperty] = useState(false);
 
   // Unified creation sheet — address resolved async on map tap
@@ -251,6 +256,24 @@ export default function RealMapScreen({ navigation }: any) {
    * detail-sheet open path AND the property-save path — previously only the
    * open path computed it, so editing roof age never moved the rating.
    */
+  /**
+   * Pull this point's hail history once per door so the live rating can
+   * recompute instantly as roof inputs change. Cheap: one RPC, ~80 rows.
+   */
+  const loadPendingHail = async (lat: number, lng: number) => {
+    setPendingHailSizes(null);
+    setPendingHailLoading(true);
+    try {
+      const hits = await HailHistoryService.getStormsForPointRpc(lat, lng, CONTEXT_RADIUS_MILES);
+      setPendingHailSizes(hits.map(h => h.maxSizeInches));
+    } catch (err: any) {
+      console.warn('[Map] pending hail lookup failed:', err?.message);
+      setPendingHailSizes([]);   // show the roof-only rating rather than nothing
+    } finally {
+      setPendingHailLoading(false);
+    }
+  };
+
   /** Load the open door's current property values into the edit form. Without
    *  this, opening Edit showed whatever the knock sheet last left behind. */
   const seedPropertyForm = () => {
@@ -919,6 +942,7 @@ export default function RealMapScreen({ navigation }: any) {
       setPropertySqft(detailKnock.sqft ? String(detailKnock.sqft) : '');
       setPropertyRoofYear(detailKnock.roof_replaced_year ? String(detailKnock.roof_replaced_year) : '');
       setPropertyShingle((detailKnock.shingle_type as ShingleType) ?? 'unknown');
+      loadPendingHail(detailKnock.latitude, detailKnock.longitude);
       setPickerVisible(true);
     }, 300);
   };
@@ -1074,6 +1098,28 @@ export default function RealMapScreen({ navigation }: any) {
 
   // Which labels the current door may NOT take, and why. lead/follow_up need a
   // contact; the funnel is one-way (an inspected door can't drop back to lead).
+  /**
+   * Live susceptibility from whatever is entered RIGHT NOW. Deliberately
+   * independent of contact info — the homeowner should be able to see this
+   * before giving a name or number.
+   */
+  const livePreview = React.useMemo(() => {
+    if (!pendingHailSizes) return null;
+    const roofYear = propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined;
+    const builtYear = propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined;
+    const roof = deriveRoofAge(
+      Number.isFinite(roofYear as number) ? roofYear : undefined,
+      Number.isFinite(builtYear as number) ? builtYear : (pendingKnock?.year_built ?? undefined),
+    );
+    return assessSusceptibility({
+      hailSizesInches: pendingHailSizes,
+      roofAgeYears: roof.years,
+      roofAgeIsEstimate: roof.isEstimate,
+      shingleType: propertyShingle,
+      markedNewRoof: selectedLabel === 'new_roof',
+    });
+  }, [pendingHailSizes, propertyRoofYear, propertyYearBuilt, propertyShingle, selectedLabel, pendingKnock]);
+
   const labelBlocks = React.useMemo(() => {
     const candidates = pendingKnock
       ? labsForRole(role)
@@ -1339,6 +1385,7 @@ export default function RealMapScreen({ navigation }: any) {
                 if (pendingCoords) openKnockSession(pendingCoords.lat, pendingCoords.lng, true);
                 DoorTimerService.start('conversation'); // they opened — 5 min
                 setTimerVisible(true);
+                if (pendingCoords) loadPendingHail(pendingCoords.lat, pendingCoords.lng);
                 setPickerTab('knock');
                 setHardOpenVisible(false);
                 setPickerVisible(true);
@@ -1353,6 +1400,9 @@ export default function RealMapScreen({ navigation }: any) {
                 if (pendingCoords) openKnockSession(pendingCoords.lat, pendingCoords.lng, false);
                 // No alarm for a door that didn't open — nothing is holding you
                 // there, you just walk. Only the shift pace applies.
+                // Hail still loads: a curb-side roof assessment is exactly the
+                // case where nobody answered.
+                if (pendingCoords) loadPendingHail(pendingCoords.lat, pendingCoords.lng);
                 setPickerTab('knock');
                 setHardOpenVisible(false);
                 setPickerVisible(true);
@@ -1508,6 +1558,58 @@ export default function RealMapScreen({ navigation }: any) {
                     multiline
                     numberOfLines={2}
                   />
+
+                  {/* ROOF — on the KNOCK tab, not behind the Contact tab.
+                      These are curb-side observations you make by looking, and
+                      the owner needs to show the rating to a homeowner BEFORE
+                      they have given a name or number. Previously they sat
+                      under HOMEOWNER INFO, which also made them unreachable
+                      entirely on a door that never opened. */}
+                  <Text style={styles.pickerSectionTitle}>ROOF</Text>
+                  <TextInput
+                    style={[styles.contactInput, { marginBottom: 6 }]}
+                    placeholder="Roof last replaced (year) — optional"
+                    placeholderTextColor="#9ca3af"
+                    value={propertyRoofYear}
+                    onChangeText={setPropertyRoofYear}
+                    keyboardType="number-pad"
+                  />
+                  <View style={styles.shingleRow}>
+                    {(['3tab', 'architectural', 'class4', 'unknown'] as ShingleType[]).map(t => (
+                      <TouchableOpacity
+                        key={t}
+                        style={[styles.shingleChip, propertyShingle === t && styles.shingleChipOn]}
+                        onPress={() => setPropertyShingle(t)}
+                      >
+                        <Text style={[styles.shingleText, propertyShingle === t && styles.shingleTextOn]}>
+                          {t === '3tab' ? '3-Tab' : t === 'architectural' ? 'Arch' : t === 'class4' ? 'Class 4' : '?'}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  {/* Live rating — recomputes from the inputs above as they
+                      change, so it can be shown at the door immediately. */}
+                  {livePreview && (
+                    <View style={styles.previewBox}>
+                      <View style={styles.damageRow}>
+                        <View style={[styles.damagePill, { backgroundColor: BAND_COLOR[livePreview.band] }]}>
+                          <Text style={styles.damagePillText}>
+                            {BAND_LABEL[livePreview.band]} {livePreview.index}
+                          </Text>
+                        </View>
+                        <Text style={styles.damageReasons} numberOfLines={3}>
+                          {livePreview.reasons.join(' · ')}
+                        </Text>
+                      </View>
+                      <Text style={styles.damageCaveat}>
+                        Susceptibility index — a targeting aid, not a probability or an inspection.
+                      </Text>
+                    </View>
+                  )}
+                  {pendingHailLoading && (
+                    <Text style={styles.previewLoading}>Checking this address's hail history…</Text>
+                  )}
                 </>
               ) : (
                 <>
@@ -1649,30 +1751,6 @@ export default function RealMapScreen({ navigation }: any) {
                     onChangeText={setPropertySqft}
                     keyboardType="number-pad"
                   />
-                  <TextInput
-                    style={[styles.contactInput, { marginBottom: 4 }]}
-                    placeholder="Roof last replaced (year)"
-                    placeholderTextColor="#9ca3af"
-                    value={propertyRoofYear}
-                    onChangeText={setPropertyRoofYear}
-                    keyboardType="number-pad"
-                  />
-                  <Text style={styles.roofHint}>
-                    Roof year beats house year for the damage estimate — roofs get replaced.
-                  </Text>
-                  <View style={styles.shingleRow}>
-                    {(['3tab', 'architectural', 'class4', 'unknown'] as ShingleType[]).map(t => (
-                      <TouchableOpacity
-                        key={t}
-                        style={[styles.shingleChip, propertyShingle === t && styles.shingleChipOn]}
-                        onPress={() => setPropertyShingle(t)}
-                      >
-                        <Text style={[styles.shingleText, propertyShingle === t && styles.shingleTextOn]}>
-                          {t === '3tab' ? '3-Tab' : t === 'architectural' ? 'Arch' : t === 'class4' ? 'Class 4' : '?'}
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
                 </>
               )}
             </ScrollView>
@@ -2188,6 +2266,11 @@ const styles = StyleSheet.create({
   roofHint: { fontSize: 10, color: '#9ca3af', marginBottom: 8, paddingHorizontal: 2 },
   doorStatsLine: { fontSize: 12, color: '#374151', marginBottom: 8, lineHeight: 17 },
   shingleRow: { flexDirection: 'row', gap: 6, marginBottom: 10 },
+  previewBox: {
+    backgroundColor: '#f8fafc', borderRadius: 10, padding: 10, marginBottom: 10,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: '#e2e8f0',
+  },
+  previewLoading: { fontSize: 11, color: '#9ca3af', marginBottom: 10 },
   shingleChip: {
     flex: 1, paddingVertical: 7, borderRadius: 8,
     backgroundColor: '#f3f4f6', alignItems: 'center',
