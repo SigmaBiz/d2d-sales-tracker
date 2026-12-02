@@ -132,7 +132,11 @@ export interface Knock {
   rating?: number;
   photo_url?: string;
   storm_date?: string; // YYYY-MM-DD of storm that prompted this canvass
-  knocked_at: Date;
+  knocked_at: Date;          // FIRST knock — analytics key off this; never reused
+  /** How many times this door has been knocked. 1 = first visit. */
+  attempt_count?: number;
+  /** Most recent attempt. Distinct from knocked_at on purpose. */
+  last_knocked_at?: string;
   syncStatus: 'pending' | 'synced';
   // Lead lifecycle (F2a). Null/undefined until a door enters an inspection flow.
   service_type?: ServiceType;

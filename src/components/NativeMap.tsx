@@ -295,7 +295,13 @@ const NativeMap = forwardRef<NativeMapRef, NativeMapProps>(({
       {/* Knock markers — emoji pin */}
       {knocks.map(knock => (
         <Marker
-          key={knock.id}
+          // Key encodes everything the pin DRAWS, not just identity.
+          // tracksViewChanges={false} snapshots the marker to a static image
+          // for performance, so a re-render with the same key keeps the OLD
+          // bitmap — the tally badge would never appear, and (latent until
+          // now) a relabelled door kept its old emoji. Changing the key forces
+          // the one marker that actually changed to remount.
+          key={`${knock.id}:${knock.label}:${knock.attempt_count ?? 1}:${knock.notes ? 1 : 0}`}
           coordinate={{ latitude: knock.latitude, longitude: knock.longitude }}
           onPress={e => {
             e.stopPropagation();
@@ -309,6 +315,13 @@ const NativeMap = forwardRef<NativeMapRef, NativeMapProps>(({
             </Text>
             {!!knock.notes?.trim() && (
               <Text style={styles.notesBadge}>📝</Text>
+            )}
+            {/* Repeat-visit tally. Shown on the pin so a door you have already
+                hit three times is obvious from the street, without opening it. */}
+            {(knock.attempt_count ?? 1) > 1 && (
+              <View style={styles.attemptBadge}>
+                <Text style={styles.attemptBadgeText}>{knock.attempt_count}</Text>
+              </View>
             )}
           </View>
         </Marker>
@@ -344,6 +357,13 @@ const styles = StyleSheet.create({
     right: -3,
     fontSize: 11,
   },
+  attemptBadge: {
+    position: 'absolute', bottom: -4, right: -4,
+    minWidth: 16, height: 16, borderRadius: 8,
+    backgroundColor: '#1e40af', alignItems: 'center', justifyContent: 'center',
+    paddingHorizontal: 3, borderWidth: 1.5, borderColor: 'white',
+  },
+  attemptBadgeText: { color: 'white', fontSize: 9, fontWeight: '800' },
   spotterPin: {
     backgroundColor: 'white',
     borderRadius: 16,

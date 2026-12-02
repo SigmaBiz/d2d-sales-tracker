@@ -19,6 +19,7 @@ import {
 
 const OFFLINE_QUEUE_KEY = '@knock_offline_queue';
 const KNOCKS_CACHE_KEY = '@knocks_cache';
+const REKNOCK_QUEUE_KEY = '@reknock_queue';
 const TEAM_ID_KEY = '@team_id';
 const TEAM_SETUP_DONE_KEY = '@team_setup_done';
 const MAX_HISTORY_PER_KNOCK = 10;
@@ -543,6 +544,113 @@ export class SupabaseService {
     return (data ?? []) as Array<{ knock_id: string; previous_label?: string; new_label: string; changed_at: string }>;
   }
 
+  /**
+   * Record another knock at an existing door — the tally.
+   *
+   * Increments attempt_count, stamps last_knocked_at, and appends a
+   * knock_history row so the individual attempt timestamps survive for the
+   * "what time does this door answer" analysis. `knocked_at` is deliberately
+   * untouched: it means FIRST knock, and the date windows, trajectory stats
+   * and funnel all key off it.
+   *
+   * Offline: queued as a pending increment and replayed on reconnect, because
+   * re-knocking is a field action and the whole point of the offline work was
+   * that field actions never depend on signal.
+   */
+  static async recordReknock(
+    knockId: string,
+    currentLabel: KnockOutcome,
+  ): Promise<{ ok: boolean; attemptCount?: number; error?: string }> {
+    const nowIso = new Date().toISOString();
+
+    try {
+      // Read-modify-write. A race would need two devices on the same door in
+      // the same second; the cost is one undercounted attempt, which is not
+      // worth a transaction here.
+      const { data: cur, error: readErr } = await supabase
+        .from('knocks')
+        .select('attempt_count')
+        .eq('id', knockId)
+        .maybeSingle();
+      if (readErr) throw readErr;
+      if (!cur) throw new Error('not_on_server');
+
+      const next = (cur.attempt_count ?? 1) + 1;
+      const { error: updErr } = await supabase
+        .from('knocks')
+        .update({ attempt_count: next, last_knocked_at: nowIso })
+        .eq('id', knockId);
+      if (updErr) throw updErr;
+
+      // Timestamped trail. same→same label is what marks it as a re-knock
+      // rather than a relabel; the UI renders it accordingly.
+      await supabase.from('knock_history').insert({
+        knock_id: knockId,
+        user_id: this.userId ?? undefined,
+        previous_label: currentLabel,
+        new_label: currentLabel,
+        notes: `Knocked again (attempt ${next})`,
+      });
+
+      return { ok: true, attemptCount: next };
+    } catch (err: any) {
+      // Offline or not-yet-synced — queue it.
+      await this.queueReknock(knockId, nowIso);
+      return { ok: true, error: 'queued' };
+    }
+  }
+
+  private static async queueReknock(knockId: string, atIso: string): Promise<void> {
+    try {
+      const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+      const q: Array<{ knockId: string; at: string }> = raw ? JSON.parse(raw) : [];
+      q.push({ knockId, at: atIso });
+      await AsyncStorage.setItem(REKNOCK_QUEUE_KEY, JSON.stringify(q));
+    } catch (err: any) {
+      console.warn('[Supabase] could not queue re-knock:', err?.message);
+    }
+  }
+
+  /** Replay queued re-knocks. Called from the same drains as the knock queue. */
+  static async syncReknocks(): Promise<number> {
+    let queue: Array<{ knockId: string; at: string }> = [];
+    try {
+      const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+      queue = raw ? JSON.parse(raw) : [];
+    } catch { return 0; }
+    if (!queue.length || !this.userId) return 0;
+
+    const remaining: typeof queue = [];
+    let applied = 0;
+    for (const item of queue) {
+      try {
+        const { data: cur, error } = await supabase
+          .from('knocks').select('attempt_count').eq('id', item.knockId).maybeSingle();
+        if (error || !cur) { remaining.push(item); continue; }
+        const { error: updErr } = await supabase
+          .from('knocks')
+          .update({ attempt_count: (cur.attempt_count ?? 1) + 1, last_knocked_at: item.at })
+          .eq('id', item.knockId);
+        if (updErr) { remaining.push(item); continue; }
+        applied++;
+      } catch {
+        remaining.push(item);
+      }
+    }
+    await AsyncStorage.setItem(REKNOCK_QUEUE_KEY, JSON.stringify(remaining));
+    return applied;
+  }
+
+  /** Locally-queued re-knocks for a door, so the UI can show the tally
+   *  optimistically before it has synced. */
+  static async pendingReknockCount(knockId: string): Promise<number> {
+    try {
+      const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+      const q: Array<{ knockId: string }> = raw ? JSON.parse(raw) : [];
+      return q.filter(i => i.knockId === knockId).length;
+    } catch { return 0; }
+  }
+
   /** Append-only event history for one knock (the per-lead Log). */
   static async getLeadEvents(knockId: string): Promise<Array<{
     action: string; from_status: string | null; to_status: string | null;
@@ -1047,6 +1155,12 @@ export class SupabaseService {
         OFFLINE_QUEUE_KEY,
         JSON.stringify(current.filter(e => !done.has(e.knock.id)))
       );
+
+      // Re-knock tallies drain on the same triggers — they are field actions
+      // too, and a tally stranded offline is lost work just like a knock.
+      // Runs after the knock upserts so a re-knock on a brand-new door finds
+      // its row already present.
+      await this.syncReknocks();
     } finally {
       this.syncing = false;
     }
@@ -1092,6 +1206,8 @@ export class SupabaseService {
       photo_url: row.photo_url ?? undefined,
       storm_date: row.storm_date ?? undefined,
       knocked_at: new Date(row.knocked_at),
+      attempt_count: row.attempt_count ?? 1,
+      last_knocked_at: row.last_knocked_at ?? undefined,
       syncStatus: 'synced',
       year_built: row.year_built ?? undefined,
       roof_replaced_year: row.roof_replaced_year ?? undefined,

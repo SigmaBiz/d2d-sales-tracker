@@ -30,7 +30,9 @@ export interface SupabaseKnock {
   shingle_type?: string;
   photo_url?: string;
   storm_date?: string; // YYYY-MM-DD
-  knocked_at?: string; // ISO timestamptz
+  knocked_at?: string; // ISO timestamptz — FIRST knock
+  attempt_count?: number;
+  last_knocked_at?: string;
   // Lead lifecycle (F2a)
   service_type?: string;  // live | scheduled | repair
   status?: string;        // LeadStatus

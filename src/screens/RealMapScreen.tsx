@@ -167,6 +167,7 @@ export default function RealMapScreen({ navigation }: any) {
   const [doorStats, setDoorStats] = useState<AddressHailStats | null>(null);
   const [doorDamage, setDoorDamage] = useState<DamageAssessment | null>(null);
   const [doorSusceptibility, setDoorSusceptibility] = useState<Susceptibility | null>(null);
+  const [reknocking, setReknocking] = useState(false);
   // Re-renders the pace readout as the shift burns down (cosmetic only).
   const [paceTick, setPaceTick] = useState(0);
 
@@ -308,6 +309,36 @@ export default function RealMapScreen({ navigation }: any) {
     } catch (err: any) {
       console.warn('[Map] door model refresh failed:', err?.message);
     }
+  };
+
+  /**
+   * Tally another visit to this door. Optimistic: the count moves immediately
+   * and the sheet closes, because at a door you want one tap and to keep
+   * walking. Sync is the queue's problem, exactly like a new knock.
+   */
+  const handleReknock = async () => {
+    if (!detailKnock || reknocking) return;
+    setReknocking(true);
+    const nowIso = new Date().toISOString();
+    const next = (detailKnock.attempt_count ?? 1) + 1;
+
+    // Optimistic local update first — the UI must not wait on the network.
+    const updated: Knock = { ...detailKnock, attempt_count: next, last_knocked_at: nowIso };
+    setDetailKnock(updated);
+    setKnocks(prev => prev.map(k => (k.id === detailKnock.id ? updated : k)));
+
+    const res = await SupabaseService.recordReknock(detailKnock.id, detailKnock.label);
+    setReknocking(false);
+    setDetailVisible(false);
+
+    // Confirm, naming the count — otherwise a silent tap is indistinguishable
+    // from a missed tap, and you'd double-tally.
+    Alert.alert(
+      `Attempt ${next} recorded`,
+      res.error === 'queued'
+        ? 'Saved on this phone — it will upload when you have signal.'
+        : `${detailKnock.address ?? 'This door'} — ${next} attempts total.`
+    );
   };
 
   const recordObservation = async (damageFound: boolean) => {
@@ -1838,11 +1869,40 @@ export default function RealMapScreen({ navigation }: any) {
                   </View>
                 </View>
 
-                {/* Meta: timestamp + storm date */}
+                {/* KNOCK AGAIN — the primary action on a repeat door, placed
+                    above everything else because for a "no home" the answer is
+                    almost always "came back, still nobody". Deliberately NOT a
+                    peer of Relabel further down: relabelling is the rare case,
+                    tallying is the common one, and burying the common action
+                    behind a scroll is what made people relabel instead. */}
+                <TouchableOpacity
+                  style={styles.reknockButton}
+                  onPress={handleReknock}
+                  disabled={reknocking}
+                >
+                  {reknocking ? (
+                    <ActivityIndicator color="white" size="small" />
+                  ) : (
+                    <Text style={styles.reknockButtonText}>
+                      ➕  Knocked again
+                      {(detailKnock.attempt_count ?? 1) > 1
+                        ? `  ·  ${detailKnock.attempt_count} attempts so far`
+                        : ''}
+                    </Text>
+                  )}
+                </TouchableOpacity>
+
+                {/* Meta: first knock, attempts, most recent */}
                 <View style={styles.detailMetaRow}>
                   <Text style={styles.detailMeta}>
+                    {(detailKnock.attempt_count ?? 1) > 1 ? 'First: ' : ''}
                     {formatDate(detailKnock.knocked_at)}
                   </Text>
+                  {(detailKnock.attempt_count ?? 1) > 1 && detailKnock.last_knocked_at && (
+                    <Text style={styles.detailMetaBadge}>
+                      Last: {formatDate(detailKnock.last_knocked_at)}
+                    </Text>
+                  )}
                   {detailKnock.storm_date && (
                     <Text style={styles.detailMetaBadge}>
                       Storm: {detailKnock.storm_date}
@@ -2436,6 +2496,11 @@ const styles = StyleSheet.create({
   detailAddress: { fontSize: 13, color: '#6b7280', marginTop: 2 },
   detailAddressLink: { fontSize: 13, color: '#1e40af', marginTop: 2, textDecorationLine: 'underline' },
   detailMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 },
+  reknockButton: {
+    backgroundColor: '#1e40af', borderRadius: 12,
+    paddingVertical: 14, alignItems: 'center', marginBottom: 12,
+  },
+  reknockButtonText: { color: 'white', fontSize: 15, fontWeight: '800' },
   detailMeta: { fontSize: 13, color: '#6b7280' },
   detailMetaBadge: {
     fontSize: 12, color: '#1e40af', backgroundColor: '#dbeafe',
