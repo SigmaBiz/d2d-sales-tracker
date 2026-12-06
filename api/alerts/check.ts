@@ -156,7 +156,84 @@ async function sendExpoNotifications(tokens: string[], title: string, body: stri
  * Trigger GitHub Actions workflow to process MESH swath for a given storm date.
  * Non-fatal if it fails — swath can still be processed manually.
  */
-async function triggerSwathProcessing(stormDate: string, alertId: string): Promise<void> {
+/**
+ * Calendar date in OKLAHOMA time (YYYY-MM-DD), not UTC.
+ *
+ * Vercel runs in UTC, and UTC rolls over at 6 PM Central (7 PM in summer). The
+ * storm date used to be `new Date().toISOString().slice(0, 10)`, so every
+ * evening storm was split: warnings before 6 PM filed under the real date,
+ * warnings after it under TOMORROW's (2026-12-05: one storm, two entries,
+ * the complete one labelled 12-06). The date of loss is a local-calendar fact.
+ */
+export function centralDate(at: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(at);
+}
+
+/** YYYY-MM-DD minus one calendar day (pure date math, no timezone). */
+export function previousDate(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+}
+
+/**
+ * Once per night, re-run yesterday's storm against the EXACT local-day file.
+ *
+ * MESH_Max_1440min is a rolling 24 h maximum, so a run during the storm is
+ * provisional: it can only see what has fallen so far. The file stamped at
+ * local midnight covers the local day exactly — but nothing dispatched a run
+ * after midnight unless another warning happened to fire. This does.
+ *
+ * Fires only when yesterday has provisional data in hail_grid, and records a
+ * marker row in fired_alerts so it runs once. Never throws: this endpoint is a
+ * cron heartbeat and must not fail over housekeeping.
+ */
+async function finalizeYesterday(supabase: ReturnType<typeof getSupabaseClient>): Promise<string> {
+  try {
+    const now = new Date();
+    const localHHMM = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Chicago', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).format(now);
+    // The midnight-stamped file needs a few minutes to publish.
+    if (localHHMM < '00:20') return 'too_early';
+
+    const yesterday = previousDate(centralDate(now));
+    const marker = `finalize-${yesterday}`;
+
+    const { data: done } = await supabase
+      .from('fired_alerts').select('alert_id').eq('alert_id', marker).limit(1);
+    if (done && done.length > 0) return 'already_done';
+
+    const { data: rows, error } = await supabase
+      .from('hail_grid').select('date').eq('date', yesterday).limit(1);
+    if (error) return `hail_grid_error:${error.message}`;
+
+    const hasData = !!rows && rows.length > 0;
+    if (hasData) {
+      await triggerSwathProcessing(yesterday, marker, { skip_wait: 'true', notify: 'false' });
+    }
+    // Marker in both cases, so a quiet day costs one lookup per check, not two.
+    await supabase.from('fired_alerts').insert({
+      alert_id: marker,
+      event: hasData ? 'finalize' : 'finalize_skip',
+      hail_size: 0,
+      area_desc: `Local-day finalize for ${yesterday}`,
+      expires_at: new Date(now.getTime() + 7 * 86_400_000).toISOString(),
+      tokens_notified: 0,
+    });
+    return hasData ? `dispatched:${yesterday}` : `nothing_to_finalize:${yesterday}`;
+  } catch (err) {
+    console.warn('[Alerts] finalizeYesterday failed (non-fatal):', err);
+    return 'error';
+  }
+}
+
+async function triggerSwathProcessing(
+  stormDate: string,
+  alertId: string,
+  extraInputs: Record<string, string> = {},
+): Promise<void> {
   const token = process.env.GITHUB_ACTIONS_TOKEN;
   const repo = process.env.GITHUB_REPO; // e.g. "username/d2d-sales-tracker"
   if (!token || !repo) {
@@ -171,7 +248,7 @@ async function triggerSwathProcessing(stormDate: string, alertId: string): Promi
 
   await axios.post(
     `https://api.github.com/repos/${repo}/actions/workflows/hail-swath.yml/dispatches`,
-    { ref, inputs: { storm_date: stormDate, alert_id: alertId } },
+    { ref, inputs: { storm_date: stormDate, alert_id: alertId, ...extraInputs } },
     {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -193,6 +270,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   console.log('[Alerts] Check triggered');
 
   const supabase = getSupabaseClient();
+
+  // 0. Nightly housekeeping: finalize yesterday's storm (non-fatal, once/day).
+  const finalize = await finalizeYesterday(supabase);
+  if (finalize.startsWith('dispatched')) console.log(`[Alerts] ${finalize}`);
 
   // 1. Fetch active NWS alerts for Oklahoma
   let nwsAlerts: NWSAlert[] = [];
@@ -337,7 +418,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
 
       // 7. Trigger GitHub Actions to process MESH swath (~90 min delayed)
-      const stormDate = new Date().toISOString().slice(0, 10);
+      // Oklahoma calendar date — see centralDate().
+      const stormDate = centralDate();
       await triggerSwathProcessing(stormDate, alert.id).catch(err =>
         console.warn('[Alerts] Actions webhook failed (non-fatal):', err)
       );

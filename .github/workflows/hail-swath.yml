@@ -70,25 +70,56 @@ jobs:
           # 2h20m wait). URL corrected AND -L added so a future move self-heals.
           NOAA_DIR="https://mrms.ncep.noaa.gov/2D/MESH_Max_1440min/"
           LISTING=$(curl -sL --max-time 60 "$NOAA_DIR")
-          LATEST_FILE=$(echo "$LISTING" | grep -oP "MRMS_MESH_Max_1440min_00\.50_${DATE_NODASH}-\d{6}\.grib2\.gz" | sort | tail -1)
+
+          # WHICH FILE — the storm date is an OKLAHOMA calendar day, and
+          # MESH_Max_1440min is a rolling 24 h maximum stamped in UTC. The file
+          # stamped at local midnight ENDING the storm date therefore covers
+          # that local day exactly (TARGET). Before that file exists the run is
+          # PROVISIONAL: take the newest file so far, and let the preprocessor
+          # subtract yesterday's hail, which the rolling window still contains.
+          #
+          # This used to match on the UTC date in the filename, which cut every
+          # storm at 6 PM Central (found 2026-12-05: one evening storm filed as
+          # a partial 12-05 and a complete "12-06").
+          NEXT_LOCAL=$(date -u -d "${STORM_DATE} + 1 day" +%Y-%m-%d)
+          WINDOW_START=$(date -u -d "TZ=\"America/Chicago\" ${STORM_DATE} 00:00" +%Y%m%d-%H%M%S)
+          TARGET=$(date -u -d "TZ=\"America/Chicago\" ${NEXT_LOCAL} 00:00" +%Y%m%d-%H%M%S)
+          echo "Local day ${STORM_DATE} = UTC ${WINDOW_START} .. ${TARGET}"
+
+          ALL_STAMPS=$(echo "$LISTING" | grep -oE "MRMS_MESH_Max_1440min_00\.50_[0-9]{8}-[0-9]{6}" | sed -E 's/.*_([0-9]{8}-[0-9]{6})$/\1/' | sort -u)
+          BEST_STAMP=$(echo "$ALL_STAMPS" | awk -v lo="$WINDOW_START" -v hi="$TARGET" '$0 > lo && $0 <= hi' | tail -1)
+          LATEST_FILE=""
+          if [ -n "$BEST_STAMP" ]; then
+            LATEST_FILE="MRMS_MESH_Max_1440min_00.50_${BEST_STAMP}.grib2.gz"
+          fi
+
+          # Provisional = the chosen file ends before local midnight, so its
+          # 24 h window reaches back into yesterday.
+          if [ -n "$BEST_STAMP" ] && [[ "$BEST_STAMP" < "$TARGET" ]]; then
+            PREV_DATE=$(date -u -d "${STORM_DATE} - 1 day" +%Y-%m-%d)
+            echo "PROVISIONAL=true (file ${BEST_STAMP} < target ${TARGET}); will subtract ${PREV_DATE}"
+            echo "PREV_DATE=${PREV_DATE}" >> "$GITHUB_ENV"
+          else
+            echo "PROVISIONAL=false"
+          fi
 
           # Distinguish "listing unreachable" from "listing fine, date absent".
           # Without this the two look identical in the log, which is exactly how
           # the redirect hid for five months.
-          TOTAL_LISTED=$(echo "$LISTING" | grep -cE "MRMS_MESH_Max_1440min_00\.50_[0-9]{8}-[0-9]{6}\.grib2\.gz" || true)
-          echo "NOAA listing: ${TOTAL_LISTED} MESH files visible; match for ${DATE_NODASH}: ${LATEST_FILE:-none}"
+          TOTAL_LISTED=$(echo "$ALL_STAMPS" | grep -c . || true)
+          echo "NOAA listing: ${TOTAL_LISTED} MESH files visible; match for ${STORM_DATE}: ${LATEST_FILE:-none}"
           if [ "$TOTAL_LISTED" -eq 0 ]; then
             echo "::warning::NOAA listing returned ZERO files — the directory URL has probably moved again. Check ${NOAA_DIR}"
           fi
 
           if [ -z "$LATEST_FILE" ]; then
             echo "SOURCE=iowa-archive"
-            echo "No NOAA real-time file found for ${STORM_DATE}. Trying next day (Iowa State archive)..."
-            # Fall back to Iowa State archive. The 24h-max file timestamped
-            # 00:00Z on storm_date+1 covers the storm day, and the archive
-            # directories are organized by the FILE's date — both path and
-            # filename use NEXT_DATE (using the storm date's path 404s).
-            NEXT_DATE=$(date -d "${STORM_DATE} + 1 day" +%Y%m%d 2>/dev/null || date -j -v+1d -f "%Y-%m-%d" "${STORM_DATE}" +%Y%m%d)
+            echo "No NOAA real-time file found for ${STORM_DATE}. Trying the Iowa State archive..."
+            # Fall back to the Iowa State archive.
+            # Archive directories are organised by the FILE's UTC date, which
+            # is TARGET's date (local midnight ending the storm date).
+            NEXT_DATE="${TARGET:0:8}"
+            TARGET_HMS="${TARGET:9:6}"
             YYYY="${NEXT_DATE:0:4}"
             MM="${NEXT_DATE:4:2}"
             DD="${NEXT_DATE:6:2}"
@@ -103,13 +134,17 @@ jobs:
             # every date that already processed keeps producing identical
             # output; otherwise take the earliest available that day.
             IOWA_LIST=$(curl -sL --max-time 60 "$IOWA_DIR")
-            IOWA_FILE=$(echo "$IOWA_LIST" \
-              | grep -oE "(MESH|MRMS)_Max_1440min_00\.50_${NEXT_DATE}-[0-9]{6}\.grib2\.gz" \
-              | sort -u | grep -- "-000000" | head -1)
+            IOWA_FILES=$(echo "$IOWA_LIST" \
+              | grep -oE "(MESH|MRMS)_Max_1440min_00\.50_${NEXT_DATE}-[0-9]{6}\.grib2\.gz" | sort -u)
+            # Prefer the local-midnight file (exact local day). Then the last
+            # one before it, then the first after it (2021 has ~4 files/day
+            # starting 12:00Z, so "after" is all there is).
+            IOWA_FILE=$(echo "$IOWA_FILES" | grep -- "-${TARGET_HMS}" | head -1)
             if [ -z "$IOWA_FILE" ]; then
-              IOWA_FILE=$(echo "$IOWA_LIST" \
-                | grep -oE "(MESH|MRMS)_Max_1440min_00\.50_${NEXT_DATE}-[0-9]{6}\.grib2\.gz" \
-                | sort -u | head -1)
+              IOWA_FILE=$(echo "$IOWA_FILES" | awk -v hms="$TARGET_HMS" '{ t=$0; sub(/.*-/, "", t); sub(/\.grib2\.gz$/, "", t); if (t <= hms) print $0 }' | tail -1)
+            fi
+            if [ -z "$IOWA_FILE" ]; then
+              IOWA_FILE=$(echo "$IOWA_FILES" | head -1)
             fi
 
             if [ -z "$IOWA_FILE" ]; then

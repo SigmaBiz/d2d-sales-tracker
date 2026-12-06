@@ -217,6 +217,40 @@ async function uploadToR2(client, dateStr, payload) {
   console.log(`[preprocess] Uploaded: ${key}`);
 }
 
+// ─── Provisional runs: remove yesterday's hail ───────────────────────────────
+// MESH_Max_1440min is a ROLLING 24 h maximum. A run made before the local day
+// has ended reads a file whose window reaches back into YESTERDAY, so the
+// morning after a storm it would re-file last night's hail under today's date.
+// When the workflow flags the run as provisional (PREV_DATE set), drop every
+// grid point whose value is no bigger than what yesterday already recorded at
+// that point: a rolling max that has not grown is yesterday's hail, not new.
+// The nightly finalize run uses the exact local-day file and needs none of this.
+async function subtractPreviousDay(reports) {
+  const prev = process.env.PREV_DATE;
+  if (!prev || reports.length === 0) return reports;
+  const base = process.env.MESH_API_BASE || 'https://d2d-sales-tracker-tau.vercel.app';
+  try {
+    const res = await fetch(`${base}/api/mesh/${prev}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    const prevSize = new Map();
+    for (const r of body.reports || []) {
+      prevSize.set(`${r.latitude.toFixed(3)},${r.longitude.toFixed(3)}`, r.size);
+    }
+    if (prevSize.size === 0) return reports;
+    const kept = reports.filter(r => {
+      const was = prevSize.get(`${r.latitude.toFixed(3)},${r.longitude.toFixed(3)}`);
+      return was === undefined || r.size > was + 0.005;
+    });
+    console.log(`[preprocess] Provisional run: removed ${reports.length - kept.length} points already recorded on ${prev}; ${kept.length} remain.`);
+    return kept;
+  } catch (err) {
+    // Keep everything rather than lose real hail; the nightly finalize corrects it.
+    console.warn(`[preprocess] Could not load ${prev} to subtract (${err.message}) — keeping all points.`);
+    return reports;
+  }
+}
+
 // ─── Supabase hail_grid ingest ───────────────────────────────────────────────
 // Mirrors the R2 upload: same reports, one row per grid point, so the
 // address→storms lookup learns about this date automatically.
@@ -231,6 +265,13 @@ async function upsertToHailGrid(reports, dateStr) {
   }
   const { createClient } = require(path.join(__dirname, '../api/node_modules/@supabase/supabase-js'));
   const supabase = createClient(url, key);
+  // REPLACE, not merge: clear the date first. A re-run with a tighter window
+  // (the nightly local-day finalize) can legitimately contain FEWER points
+  // than the provisional run it supersedes; an upsert alone would leave the
+  // stale ones behind forever.
+  const { error: delErr } = await supabase.from('hail_grid').delete().eq('date', dateStr);
+  if (delErr) throw new Error(`hail_grid clear failed: ${delErr.message}`);
+
   const rows = reports.map(r => ({
     date: dateStr,
     latitude: r.latitude,
@@ -313,7 +354,8 @@ async function main() {
   console.log('');
 
   const startTime = Date.now();
-  const reports = await parseGrib2(gribPath, dateStr);
+  let reports = await parseGrib2(gribPath, dateStr);
+  reports = await subtractPreviousDay(reports);
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
   if (reports.length === 0) {
@@ -370,10 +412,9 @@ async function main() {
     console.log(`[preprocess] Saved locally (no R2): ${outPath}`);
   }
 
-  // Ingest into Supabase hail_grid (address→storms lookup)
-  if (reports.length > 0) {
-    await upsertToHailGrid(reports, dateStr);
-  }
+  // Ingest into Supabase hail_grid (address→storms lookup). Runs for an empty
+  // result too, so a date that turns out to have no hail is cleared.
+  await upsertToHailGrid(reports, dateStr);
 }
 
 main().catch((err) => {
