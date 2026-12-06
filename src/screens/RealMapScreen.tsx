@@ -26,6 +26,7 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { formatAsYouTypeUS, isValidUSPhone, toE164 } from '../utils/phone';
 import DoorTimerChip from '../components/DoorTimerChip';
 import StarRating from '../components/StarRating';
+import RoofTakeoffCard from '../components/RoofTakeoffCard';
 import { openConfirmationDraft } from '../services/appointmentEmail';
 import SlotPicker, { Slot } from '../components/SlotPicker';
 import { canApplyLabel, blockedReasons } from '../utils/labelRules';
@@ -2215,6 +2216,9 @@ export default function RealMapScreen({ navigation }: any) {
                     </View>
                   )}
                 </View>
+
+                {/* Roof measurements — on-demand takeoff (each order ~10¢) */}
+                <RoofTakeoffCard knock={detailKnock} />
 
                 {/* Lifecycle status + role-legal actions (in-flight leads) */}
                 {detailKnock.status && (

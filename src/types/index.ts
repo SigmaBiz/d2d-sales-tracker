@@ -159,6 +159,32 @@ export interface Knock {
   }>;
 }
 
+/**
+ * One roof-takeoff order (table roof_takeoffs, written only by api/roof/takeoff).
+ * `result` is the roof-takeoff engine's TakeoffResult; the app reads only the
+ * fields typed here. Linear items are decimal feet.
+ */
+export type RoofTakeoffStatus = 'running' | 'ok' | 'no_building' | 'error';
+export interface RoofTakeoffLines { ridge: number; hip: number; valley: number; eave: number; rake: number; perimeter: number }
+export interface RoofTakeoff {
+  id: string;
+  knock_id: string;
+  status: RoofTakeoffStatus;
+  grade?: 'GREEN' | 'YELLOW' | 'RED' | null;
+  squares?: number | null;
+  pitch?: string | null;
+  error?: string | null;
+  engine_version?: string | null;
+  imagery_date?: string | null;
+  created_at: string;
+  finished_at?: string | null;
+  result?: {
+    totals: { squares: number; pitch: string; lines: RoofTakeoffLines | null; warnings: string[] };
+    confidence: { grade: 'GREEN' | 'YELLOW' | 'RED'; reasons: string[] };
+    building: { distanceM: number; locatedBy?: 'address' | 'pin' };
+  } | null;
+}
+
 export interface KnockContact {
   id: string;
   knock_id: string;

@@ -11,7 +11,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { supabase, SupabaseKnock, SupabaseKnockHistory, SupabaseContact } from './supabaseClient';
-import { Knock, KnockContact, KnockOutcome, AppNotification } from '../types';
+import { Knock, KnockContact, KnockOutcome, AppNotification, RoofTakeoff } from '../types';
 import {
   newKnockId, mergeKnocks, removeSynced, reviveKnocks, capCache,
   QueuedKnock, normalizeQueue,
@@ -540,6 +540,67 @@ export class SupabaseService {
     } catch (err: any) {
       return { ok: false, error: err?.message ?? 'Network error' };
     }
+  }
+
+  // ── Roof takeoff (on demand; each order costs ~10¢ server-side) ──────────────
+
+  private static roofCacheKey(knockId: string) { return `@roof_takeoff_${knockId}`; }
+
+  /** Last takeoff seen for this door on this phone — readable with no signal. */
+  static async getCachedRoofTakeoff(knockId: string): Promise<RoofTakeoff | null> {
+    try {
+      const raw = await AsyncStorage.getItem(this.roofCacheKey(knockId));
+      return raw ? (JSON.parse(raw) as RoofTakeoff) : null;
+    } catch { return null; }
+  }
+
+  private static async cacheRoofTakeoff(knockId: string, t: RoofTakeoff | null) {
+    try {
+      // a `running` row is transient: keep showing the last finished one offline
+      if (t && t.status !== 'running') await AsyncStorage.setItem(this.roofCacheKey(knockId), JSON.stringify(t));
+    } catch { /* cache is best-effort */ }
+  }
+
+  private static async roofCall(
+    method: 'GET' | 'POST', knockId: string, force: boolean, timeoutMs: number
+  ): Promise<{ ok: boolean; takeoff?: RoofTakeoff | null; error?: string }> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) return { ok: false, error: 'Not authenticated' };
+      const url = method === 'GET'
+        ? `${API_BASE}/api/roof/takeoff?knock_id=${encodeURIComponent(knockId)}`
+        : `${API_BASE}/api/roof/takeoff`;
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: method === 'POST' ? JSON.stringify({ knock_id: knockId, force }) : undefined,
+        signal: ctrl.signal,
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 202) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+      const takeoff = (body.takeoff ?? null) as RoofTakeoff | null;
+      await this.cacheRoofTakeoff(knockId, takeoff);
+      return { ok: true, takeoff };
+    } catch (err: any) {
+      // An aborted ORDER keeps running on the server; the card polls GET to pick it up.
+      if (err?.name === 'AbortError') return { ok: false, error: 'timeout' };
+      return { ok: false, error: err?.message ?? 'Network error' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Latest takeoff for a door. Never spends. */
+  static getRoofTakeoff(knockId: string) {
+    return this.roofCall('GET', knockId, false, 15_000);
+  }
+
+  /** Order a takeoff (~10¢). Returns the stored one instead unless `force`. */
+  static orderRoofTakeoff(knockId: string, force = false) {
+    return this.roofCall('POST', knockId, force, 75_000);
   }
 
   /**
