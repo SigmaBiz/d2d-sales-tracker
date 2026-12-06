@@ -26,9 +26,19 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { formatAsYouTypeUS, isValidUSPhone, toE164 } from '../utils/phone';
 import DoorTimerChip from '../components/DoorTimerChip';
 import StarRating from '../components/StarRating';
+import RoofTakeoffCard from '../components/RoofTakeoffCard';
 import { openConfirmationDraft } from '../services/appointmentEmail';
 import SlotPicker, { Slot } from '../components/SlotPicker';
 import { canApplyLabel, blockedReasons } from '../utils/labelRules';
+import { HailHistoryService } from '../services/hailHistoryService';
+import { computeAddressStats, summarizeStats, AddressHailStats } from '../utils/addressStats';
+import {
+  assessDamage, deriveRoofAge, BAND_LABEL, BAND_COLOR, DamageAssessment,
+  assessSusceptibility, Susceptibility,
+} from '../utils/damageScore';
+import { ShingleType, SHINGLE_LABEL } from '../utils/roofResistance';
+import { DamageObservations } from '../services/damageObservations';
+import { CONTEXT_RADIUS_MILES } from '../utils/stormPicks';
 import { DoorTimerService } from '../services/doorTimerService';
 import {
   remainingShiftMinutes, doorBudgetMinutes, paceBand, PACE_COLOR,
@@ -120,6 +130,13 @@ export default function RealMapScreen({ navigation }: any) {
   const [propertyFormVisible, setPropertyFormVisible] = useState(false);
   const [propertyYearBuilt, setPropertyYearBuilt] = useState('');
   const [propertySqft, setPropertySqft] = useState('');
+  const [propertyRoofYear, setPropertyRoofYear] = useState(''); // roof, not house
+  const [propertyShingle, setPropertyShingle] = useState<ShingleType>('unknown');
+  // Hail sizes for the door currently being labelled — fetched once when the
+  // sheet opens so the live rating can recompute locally on every keystroke
+  // without hitting the network again.
+  const [pendingHailSizes, setPendingHailSizes] = useState<number[] | null>(null);
+  const [pendingHailLoading, setPendingHailLoading] = useState(false);
   const [savingProperty, setSavingProperty] = useState(false);
 
   // Unified creation sheet — address resolved async on map tap
@@ -147,6 +164,11 @@ export default function RealMapScreen({ navigation }: any) {
   // Unsynced knock count. Surfaced because silent sync is how data loss stays
   // invisible — the owner should be able to SEE that everything uploaded.
   const [pendingSync, setPendingSync] = useState(0);
+  // Per-door intelligence: observed hail history + damage band for the open door.
+  const [doorStats, setDoorStats] = useState<AddressHailStats | null>(null);
+  const [doorDamage, setDoorDamage] = useState<DamageAssessment | null>(null);
+  const [doorSusceptibility, setDoorSusceptibility] = useState<Susceptibility | null>(null);
+  const [reknocking, setReknocking] = useState(false);
   // Re-renders the pace readout as the shift burns down (cosmetic only).
   const [paceTick, setPaceTick] = useState(0);
 
@@ -224,6 +246,120 @@ export default function RealMapScreen({ navigation }: any) {
   const cutDoorTimerShort = () => {
     DoorTimerService.stop();
     setTimerVisible(false);
+  };
+
+  /**
+   * Log an inspection outcome — one row of the dataset that will eventually
+   * calibrate the index into a real probability. Records NEGATIVES too: a set
+   * of only damaged roofs can only learn "damage is likely", which is useless.
+   */
+  /**
+   * Recompute the hail stats + damage model for a knock. Shared by the
+   * detail-sheet open path AND the property-save path — previously only the
+   * open path computed it, so editing roof age never moved the rating.
+   */
+  /**
+   * Pull this point's hail history once per door so the live rating can
+   * recompute instantly as roof inputs change. Cheap: one RPC, ~80 rows.
+   */
+  const loadPendingHail = async (lat: number, lng: number) => {
+    setPendingHailSizes(null);
+    setPendingHailLoading(true);
+    try {
+      const hits = await HailHistoryService.getStormsForPointRpc(lat, lng, CONTEXT_RADIUS_MILES);
+      setPendingHailSizes(hits.map(h => h.maxSizeInches));
+    } catch (err: any) {
+      console.warn('[Map] pending hail lookup failed:', err?.message);
+      setPendingHailSizes([]);   // show the roof-only rating rather than nothing
+    } finally {
+      setPendingHailLoading(false);
+    }
+  };
+
+  /** Load the open door's current property values into the edit form. Without
+   *  this, opening Edit showed whatever the knock sheet last left behind. */
+  const seedPropertyForm = () => {
+    if (!detailKnock) return;
+    setPropertyYearBuilt(detailKnock.year_built ? String(detailKnock.year_built) : '');
+    setPropertySqft(detailKnock.sqft ? String(detailKnock.sqft) : '');
+    setPropertyRoofYear(detailKnock.roof_replaced_year ? String(detailKnock.roof_replaced_year) : '');
+    setPropertyShingle((detailKnock.shingle_type as ShingleType) ?? 'unknown');
+  };
+
+  const refreshDoorModel = async (knock: Knock) => {
+    try {
+      const hits = await HailHistoryService.getStormsForPointRpc(
+        knock.latitude, knock.longitude, CONTEXT_RADIUS_MILES
+      );
+      const stats = computeAddressStats(hits);
+      setDoorStats(stats);
+      const roof = deriveRoofAge(knock.roof_replaced_year, knock.year_built);
+      setDoorDamage(assessDamage({
+        maxSizeInches: stats.maxSizeInches,
+        roofAgeYears: roof.years,
+        roofAgeIsEstimate: roof.isEstimate,
+        markedNewRoof: knock.label === 'new_roof',
+      }));
+      setDoorSusceptibility(assessSusceptibility({
+        hailSizesInches: hits.map(h => h.maxSizeInches),
+        roofAgeYears: roof.years,
+        roofAgeIsEstimate: roof.isEstimate,
+        shingleType: (knock.shingle_type as ShingleType) ?? 'unknown',
+        markedNewRoof: knock.label === 'new_roof',
+      }));
+    } catch (err: any) {
+      console.warn('[Map] door model refresh failed:', err?.message);
+    }
+  };
+
+  /**
+   * Tally another visit to this door. Optimistic: the count moves immediately
+   * and the sheet closes, because at a door you want one tap and to keep
+   * walking. Sync is the queue's problem, exactly like a new knock.
+   */
+  const handleReknock = async () => {
+    if (!detailKnock || reknocking) return;
+    setReknocking(true);
+    const nowIso = new Date().toISOString();
+    const next = (detailKnock.attempt_count ?? 1) + 1;
+
+    // Optimistic local update first — the UI must not wait on the network.
+    const updated: Knock = { ...detailKnock, attempt_count: next, last_knocked_at: nowIso };
+    setDetailKnock(updated);
+    setKnocks(prev => prev.map(k => (k.id === detailKnock.id ? updated : k)));
+
+    const res = await SupabaseService.recordReknock(detailKnock.id, detailKnock.label);
+    setPendingSync(await SupabaseService.pendingCount());
+    setReknocking(false);
+    setDetailVisible(false);
+
+    // Confirm, naming the count — otherwise a silent tap is indistinguishable
+    // from a missed tap, and you'd double-tally.
+    Alert.alert(
+      `Attempt ${next} recorded`,
+      res.error === 'queued'
+        ? 'Saved on this phone — it will upload when you have signal.'
+        : `${detailKnock.address ?? 'This door'} — ${next} attempts total.`
+    );
+  };
+
+  const recordObservation = async (damageFound: boolean) => {
+    if (!detailKnock || !doorSusceptibility) return;
+    const roof = deriveRoofAge(detailKnock.roof_replaced_year, detailKnock.year_built);
+    const res = await DamageObservations.record({
+      knockId: detailKnock.id,
+      susceptibility: doorSusceptibility,
+      shingleType: (detailKnock.shingle_type as ShingleType) ?? 'unknown',
+      roofAgeYears: roof.years,
+      roofAgeIsEstimate: roof.isEstimate,
+      damageFound,
+    });
+    Alert.alert(
+      res.ok ? 'Recorded' : 'Could not record',
+      res.ok
+        ? `Logged as ${damageFound ? 'damage found' : 'no damage'}. This trains the damage model.`
+        : (res.error ?? 'Try again later.')
+    );
   };
 
   const loadPacing = async () => {
@@ -439,7 +575,7 @@ export default function RealMapScreen({ navigation }: any) {
     setPickerNotes(''); setPickerRating(null);
     setSelectedLabel(null);
     setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-    setPropertyYearBuilt(''); setPropertySqft('');
+    setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear(''); setPropertyShingle('unknown');
     setPingOwnerSent(false);
     setPendingAddress(undefined);
     setPickerTab('knock');
@@ -462,6 +598,11 @@ export default function RealMapScreen({ navigation }: any) {
     setContactFormVisible(false);
     setDetailVisible(true);
     setDetailLoading(true);
+    // Hail history + damage band for this door. Uses the SAME read path as the
+    // address search so the two can never disagree about the same point.
+    setDoorStats(null); setDoorDamage(null); setDoorSusceptibility(null);
+    refreshDoorModel(knock);
+
     const [history, contacts] = await Promise.all([
       SupabaseService.getKnockHistory(knock.id),
       SupabaseService.getContactsForKnock(knock.id),
@@ -547,7 +688,7 @@ export default function RealMapScreen({ navigation }: any) {
       setSelectedLabel(null);
       setPickerNotes(''); setPickerRating(null);
       setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-      setPropertyYearBuilt(''); setPropertySqft('');
+      setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear(''); setPropertyShingle('unknown');
       setPingOwnerSent(false);
       await loadKnocks();
     } catch (err) {
@@ -630,7 +771,7 @@ export default function RealMapScreen({ navigation }: any) {
       setSelectedLabel(null);
       setPickerNotes(''); setPickerRating(null);
       setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-      setPropertyYearBuilt(''); setPropertySqft('');
+      setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear(''); setPropertyShingle('unknown');
       setPingOwnerSent(false);
       setServiceType('live'); setApptDate(null);
       setApptSlot(null); setSlotsUnavailable(false);
@@ -761,14 +902,26 @@ export default function RealMapScreen({ navigation }: any) {
     try {
       const year = propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined;
       const sq = propertySqft ? parseInt(propertySqft, 10) : undefined;
+      const roofYear = propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined;
+      const shingle = propertyShingle !== 'unknown' ? propertyShingle : undefined;
       await SupabaseService.updateKnockProperty(detailKnock.id, {
         year_built: year,
         sqft: sq,
+        roof_replaced_year: roofYear,
+        shingle_type: shingle,
       });
-      // Reflect in local knocks list
-      setKnocks(prev => prev.map(k =>
-        k.id === detailKnock.id ? { ...k, year_built: year, sqft: sq } : k
-      ));
+
+      const updated: Knock = {
+        ...detailKnock,
+        year_built: year, sqft: sq,
+        roof_replaced_year: roofYear, shingle_type: shingle,
+      };
+      setKnocks(prev => prev.map(k => (k.id === detailKnock.id ? updated : k)));
+      // detailKnock is its OWN snapshot — updating only `knocks` left the open
+      // sheet showing stale values, which is why entering roof age never moved
+      // the rating.
+      setDetailKnock(updated);
+      await refreshDoorModel(updated);
       setPropertyFormVisible(false);
     } catch {
       Alert.alert('Error', 'Failed to save property details.');
@@ -820,6 +973,9 @@ export default function RealMapScreen({ navigation }: any) {
       // Pre-fill property fields
       setPropertyYearBuilt(detailKnock.year_built ? String(detailKnock.year_built) : '');
       setPropertySqft(detailKnock.sqft ? String(detailKnock.sqft) : '');
+      setPropertyRoofYear(detailKnock.roof_replaced_year ? String(detailKnock.roof_replaced_year) : '');
+      setPropertyShingle((detailKnock.shingle_type as ShingleType) ?? 'unknown');
+      loadPendingHail(detailKnock.latitude, detailKnock.longitude);
       setPickerVisible(true);
     }, 300);
   };
@@ -838,8 +994,22 @@ export default function RealMapScreen({ navigation }: any) {
       let savedKnockId: string | undefined;
 
       if (pendingKnock) {
-        // Re-label existing knock
+        // Re-label existing knock.
         savedKnockId = pendingKnock.id;
+
+        // Paint the new label IMMEDIATELY. Previously this waited on the
+        // server write plus the trailing loadKnocks() refetch, so on weak
+        // signal the pin kept its old emoji for seconds — and if the write
+        // failed outright the map never changed at all.
+        const relabelled: Knock = {
+          ...pendingKnock,
+          label: selectedLabel,
+          notes: pickerNotes || undefined,
+          rating: pickerRating ?? undefined,
+        };
+        setKnocks(prev => prev.map(k => (k.id === pendingKnock.id ? relabelled : k)));
+        if (detailKnock?.id === pendingKnock.id) setDetailKnock(relabelled);
+
         await SupabaseService.updateKnockLabel(
           pendingKnock.id, pendingKnock.label, selectedLabel, pickerNotes || undefined
         );
@@ -851,10 +1021,12 @@ export default function RealMapScreen({ navigation }: any) {
             insurance_carrier: contactInsurance || undefined,
           });
         }
-        if (propertyYearBuilt || propertySqft) {
+        if (propertyYearBuilt || propertySqft || propertyRoofYear || propertyShingle !== 'unknown') {
           await SupabaseService.updateKnockProperty(pendingKnock.id, {
             year_built: propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined,
             sqft: propertySqft ? parseInt(propertySqft, 10) : undefined,
+            roof_replaced_year: propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined,
+            shingle_type: propertyShingle !== 'unknown' ? propertyShingle : undefined,
           });
         }
       } else {
@@ -882,10 +1054,12 @@ export default function RealMapScreen({ navigation }: any) {
                   insurance_carrier: contactInsurance || undefined,
                 }
               : undefined,
-            property: (propertyYearBuilt || propertySqft)
+            property: (propertyYearBuilt || propertySqft || propertyRoofYear || propertyShingle !== 'unknown')
               ? {
                   year_built: propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined,
                   sqft: propertySqft ? parseInt(propertySqft, 10) : undefined,
+                  roof_replaced_year: propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined,
+                  shingle_type: propertyShingle !== 'unknown' ? propertyShingle : undefined,
                 }
               : undefined,
           },
@@ -904,12 +1078,16 @@ export default function RealMapScreen({ navigation }: any) {
       setSelectedLabel(null);
       setPickerNotes(''); setPickerRating(null);
       setContactName(''); setContactPhone(''); setContactInsurance(''); setContactEmail('');
-      setPropertyYearBuilt(''); setPropertySqft('');
+      setPropertyYearBuilt(''); setPropertySqft(''); setPropertyRoofYear(''); setPropertyShingle('unknown');
       setPingOwnerSent(false);
       await loadKnocks();
     } catch (err) {
       Alert.alert('Error', 'Failed to save knock. Check your connection.');
       console.error('[Map] saveKnock error:', err);
+      // Reconcile: the relabel above paints optimistically, so a failed write
+      // would otherwise leave the map showing a label the server never got.
+      // Re-reading restores truth (and falls back to cache when offline).
+      loadKnocks().catch(() => {});
     } finally {
       setSavingKnock(false);
     }
@@ -971,6 +1149,28 @@ export default function RealMapScreen({ navigation }: any) {
 
   // Which labels the current door may NOT take, and why. lead/follow_up need a
   // contact; the funnel is one-way (an inspected door can't drop back to lead).
+  /**
+   * Live susceptibility from whatever is entered RIGHT NOW. Deliberately
+   * independent of contact info — the homeowner should be able to see this
+   * before giving a name or number.
+   */
+  const livePreview = React.useMemo(() => {
+    if (!pendingHailSizes) return null;
+    const roofYear = propertyRoofYear ? parseInt(propertyRoofYear, 10) : undefined;
+    const builtYear = propertyYearBuilt ? parseInt(propertyYearBuilt, 10) : undefined;
+    const roof = deriveRoofAge(
+      Number.isFinite(roofYear as number) ? roofYear : undefined,
+      Number.isFinite(builtYear as number) ? builtYear : (pendingKnock?.year_built ?? undefined),
+    );
+    return assessSusceptibility({
+      hailSizesInches: pendingHailSizes,
+      roofAgeYears: roof.years,
+      roofAgeIsEstimate: roof.isEstimate,
+      shingleType: propertyShingle,
+      markedNewRoof: selectedLabel === 'new_roof',
+    });
+  }, [pendingHailSizes, propertyRoofYear, propertyYearBuilt, propertyShingle, selectedLabel, pendingKnock]);
+
   const labelBlocks = React.useMemo(() => {
     const candidates = pendingKnock
       ? labsForRole(role)
@@ -1059,7 +1259,7 @@ export default function RealMapScreen({ navigation }: any) {
         {pendingSync > 0 && (
           <View style={styles.pendingRow}>
             <Text style={styles.pendingText}>
-              ⏳ {pendingSync} knock{pendingSync === 1 ? '' : 's'} waiting to upload — saved on this phone
+              ⏳ {pendingSync} change{pendingSync === 1 ? '' : 's'} waiting to upload — saved on this phone
             </Text>
           </View>
         )}
@@ -1236,6 +1436,7 @@ export default function RealMapScreen({ navigation }: any) {
                 if (pendingCoords) openKnockSession(pendingCoords.lat, pendingCoords.lng, true);
                 DoorTimerService.start('conversation'); // they opened — 5 min
                 setTimerVisible(true);
+                if (pendingCoords) loadPendingHail(pendingCoords.lat, pendingCoords.lng);
                 setPickerTab('knock');
                 setHardOpenVisible(false);
                 setPickerVisible(true);
@@ -1250,6 +1451,9 @@ export default function RealMapScreen({ navigation }: any) {
                 if (pendingCoords) openKnockSession(pendingCoords.lat, pendingCoords.lng, false);
                 // No alarm for a door that didn't open — nothing is holding you
                 // there, you just walk. Only the shift pace applies.
+                // Hail still loads: a curb-side roof assessment is exactly the
+                // case where nobody answered.
+                if (pendingCoords) loadPendingHail(pendingCoords.lat, pendingCoords.lng);
                 setPickerTab('knock');
                 setHardOpenVisible(false);
                 setPickerVisible(true);
@@ -1405,6 +1609,58 @@ export default function RealMapScreen({ navigation }: any) {
                     multiline
                     numberOfLines={2}
                   />
+
+                  {/* ROOF — on the KNOCK tab, not behind the Contact tab.
+                      These are curb-side observations you make by looking, and
+                      the owner needs to show the rating to a homeowner BEFORE
+                      they have given a name or number. Previously they sat
+                      under HOMEOWNER INFO, which also made them unreachable
+                      entirely on a door that never opened. */}
+                  <Text style={styles.pickerSectionTitle}>ROOF</Text>
+                  <TextInput
+                    style={[styles.contactInput, { marginBottom: 6 }]}
+                    placeholder="Roof last replaced (year) — optional"
+                    placeholderTextColor="#9ca3af"
+                    value={propertyRoofYear}
+                    onChangeText={setPropertyRoofYear}
+                    keyboardType="number-pad"
+                  />
+                  <View style={styles.shingleRow}>
+                    {(['3tab', 'architectural', 'class4', 'unknown'] as ShingleType[]).map(t => (
+                      <TouchableOpacity
+                        key={t}
+                        style={[styles.shingleChip, propertyShingle === t && styles.shingleChipOn]}
+                        onPress={() => setPropertyShingle(t)}
+                      >
+                        <Text style={[styles.shingleText, propertyShingle === t && styles.shingleTextOn]}>
+                          {t === '3tab' ? '3-Tab' : t === 'architectural' ? 'Arch' : t === 'class4' ? 'Class 4' : '?'}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  {/* Live rating — recomputes from the inputs above as they
+                      change, so it can be shown at the door immediately. */}
+                  {livePreview && (
+                    <View style={styles.previewBox}>
+                      <View style={styles.damageRow}>
+                        <View style={[styles.damagePill, { backgroundColor: BAND_COLOR[livePreview.band] }]}>
+                          <Text style={styles.damagePillText}>
+                            {BAND_LABEL[livePreview.band]} {livePreview.index}
+                          </Text>
+                        </View>
+                        <Text style={styles.damageReasons} numberOfLines={3}>
+                          {livePreview.reasons.join(' · ')}
+                        </Text>
+                      </View>
+                      <Text style={styles.damageCaveat}>
+                        Susceptibility index — a targeting aid, not a probability or an inspection.
+                      </Text>
+                    </View>
+                  )}
+                  {pendingHailLoading && (
+                    <Text style={styles.previewLoading}>Checking this address's hail history…</Text>
+                  )}
                 </>
               ) : (
                 <>
@@ -1539,7 +1795,7 @@ export default function RealMapScreen({ navigation }: any) {
                     keyboardType="number-pad"
                   />
                   <TextInput
-                    style={[styles.contactInput, { marginBottom: 8 }]}
+                    style={styles.contactInput}
                     placeholder="Square Footage (e.g. 1840)"
                     placeholderTextColor="#9ca3af"
                     value={propertySqft}
@@ -1596,6 +1852,18 @@ export default function RealMapScreen({ navigation }: any) {
           <View style={styles.detailSheet}>
             <View style={styles.pickerHandle} />
 
+            {/* SCROLLABLE body. The sheet is bottom-anchored in a flex column,
+                so without a bounded height + scroll it simply grew past the top
+                of the screen as content was added (hail stats, damage band,
+                outcome buttons) — pushing the handle, address and notes off
+                the top where they could not be reached. pickerSheet already
+                had maxHeight + ScrollView; this one never did. */}
+            <ScrollView
+              style={styles.detailScroll}
+              contentContainerStyle={styles.detailScrollContent}
+              showsVerticalScrollIndicator={true}
+              keyboardShouldPersistTaps="handled"
+            >
             {detailKnock && (
               <>
                 {/* Header: emoji + label + address */}
@@ -1621,11 +1889,40 @@ export default function RealMapScreen({ navigation }: any) {
                   </View>
                 </View>
 
-                {/* Meta: timestamp + storm date */}
+                {/* KNOCK AGAIN — the primary action on a repeat door, placed
+                    above everything else because for a "no home" the answer is
+                    almost always "came back, still nobody". Deliberately NOT a
+                    peer of Relabel further down: relabelling is the rare case,
+                    tallying is the common one, and burying the common action
+                    behind a scroll is what made people relabel instead. */}
+                <TouchableOpacity
+                  style={styles.reknockButton}
+                  onPress={handleReknock}
+                  disabled={reknocking}
+                >
+                  {reknocking ? (
+                    <ActivityIndicator color="white" size="small" />
+                  ) : (
+                    <Text style={styles.reknockButtonText}>
+                      ➕  Knocked again
+                      {(detailKnock.attempt_count ?? 1) > 1
+                        ? `  ·  ${detailKnock.attempt_count} attempts so far`
+                        : ''}
+                    </Text>
+                  )}
+                </TouchableOpacity>
+
+                {/* Meta: first knock, attempts, most recent */}
                 <View style={styles.detailMetaRow}>
                   <Text style={styles.detailMeta}>
+                    {(detailKnock.attempt_count ?? 1) > 1 ? 'First: ' : ''}
                     {formatDate(detailKnock.knocked_at)}
                   </Text>
+                  {(detailKnock.attempt_count ?? 1) > 1 && detailKnock.last_knocked_at && (
+                    <Text style={styles.detailMetaBadge}>
+                      Last: {formatDate(detailKnock.last_knocked_at)}
+                    </Text>
+                  )}
                   {detailKnock.storm_date && (
                     <Text style={styles.detailMetaBadge}>
                       Storm: {detailKnock.storm_date}
@@ -1666,6 +1963,48 @@ export default function RealMapScreen({ navigation }: any) {
                 {/* Hail history — uploaded storms that hit this address (live lookup) */}
                 <View style={styles.contactSection}>
                   <Text style={styles.historySectionTitle}>Hail History</Text>
+
+                  {doorStats && (
+                    <Text style={styles.doorStatsLine}>{summarizeStats(doorStats)}</Text>
+                  )}
+
+                  {doorSusceptibility && (
+                    <>
+                      <View style={styles.damageRow}>
+                        <View style={[styles.damagePill, { backgroundColor: BAND_COLOR[doorSusceptibility.band] }]}>
+                          <Text style={styles.damagePillText}>
+                            {BAND_LABEL[doorSusceptibility.band]} {doorSusceptibility.index}
+                          </Text>
+                        </View>
+                        <Text style={styles.damageReasons} numberOfLines={3}>
+                          {doorSusceptibility.reasons.join(' · ')}
+                        </Text>
+                      </View>
+                      <Text style={styles.damageCaveat}>
+                        Susceptibility index 0–100 from impact energy vs modelled roof resistance
+                        (age, shingle type, prior sub-severe hail). A targeting aid — not a
+                        probability, and not a substitute for an inspection.
+                      </Text>
+                      {detailKnock && (
+                        <View style={styles.obsRow}>
+                          <Text style={styles.obsPrompt}>Inspected it? Record the outcome:</Text>
+                          <TouchableOpacity
+                            style={[styles.obsBtn, styles.obsBtnYes]}
+                            onPress={() => recordObservation(true)}
+                          >
+                            <Text style={styles.obsBtnText}>Damage found</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={styles.obsBtn}
+                            onPress={() => recordObservation(false)}
+                          >
+                            <Text style={styles.obsBtnText}>No damage</Text>
+                          </TouchableOpacity>
+                        </View>
+                      )}
+                    </>
+                  )}
+
                   <HailHistoryList
                     lat={detailKnock.latitude}
                     lng={detailKnock.longitude}
@@ -1795,20 +2134,25 @@ export default function RealMapScreen({ navigation }: any) {
                 <View style={styles.contactSection}>
                   <Text style={styles.historySectionTitle}>Property Details</Text>
                   {!propertyFormVisible ? (
-                    detailKnock.year_built || detailKnock.sqft ? (
+                    detailKnock.year_built || detailKnock.sqft || detailKnock.roof_replaced_year || detailKnock.shingle_type ? (
                       <View style={styles.contactDisplay}>
                         <Text style={styles.contactDisplayRow}>
                           {[
                             detailKnock.year_built ? `📅 Built: ${detailKnock.year_built}` : null,
                             detailKnock.sqft ? `📐 ${detailKnock.sqft.toLocaleString()} sqft` : null,
+                            detailKnock.roof_replaced_year ? `🏠 Roof: ${detailKnock.roof_replaced_year}` : null,
+                            detailKnock.shingle_type ? SHINGLE_LABEL[detailKnock.shingle_type as ShingleType] : null,
                           ].filter(Boolean).join('   ·   ')}
                         </Text>
-                        <TouchableOpacity onPress={() => setPropertyFormVisible(true)}>
+                        <TouchableOpacity onPress={() => { seedPropertyForm(); setPropertyFormVisible(true); }}>
                           <Text style={styles.contactEditLink}>Edit</Text>
                         </TouchableOpacity>
                       </View>
                     ) : (
-                      <TouchableOpacity style={styles.addContactButton} onPress={() => setPropertyFormVisible(true)}>
+                      <TouchableOpacity
+                        style={styles.addContactButton}
+                        onPress={() => { seedPropertyForm(); setPropertyFormVisible(true); }}
+                      >
                         <Text style={styles.addContactButtonText}>+ Add Property Details</Text>
                       </TouchableOpacity>
                     )
@@ -1830,6 +2174,30 @@ export default function RealMapScreen({ navigation }: any) {
                         onChangeText={setPropertySqft}
                         keyboardType="number-pad"
                       />
+                      <TextInput
+                        style={styles.contactInput}
+                        placeholder="Roof last replaced (year)"
+                        placeholderTextColor="#9ca3af"
+                        value={propertyRoofYear}
+                        onChangeText={setPropertyRoofYear}
+                        keyboardType="number-pad"
+                      />
+                      <View style={styles.shingleRow}>
+                        {(['3tab', 'architectural', 'class4', 'unknown'] as ShingleType[]).map(t => (
+                          <TouchableOpacity
+                            key={t}
+                            style={[styles.shingleChip, propertyShingle === t && styles.shingleChipOn]}
+                            onPress={() => setPropertyShingle(t)}
+                          >
+                            <Text style={[styles.shingleText, propertyShingle === t && styles.shingleTextOn]}>
+                              {t === '3tab' ? '3-Tab' : t === 'architectural' ? 'Arch' : t === 'class4' ? 'Class 4' : '?'}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                      <Text style={styles.roofHint}>
+                        Roof age and shingle type feed the damage rating above.
+                      </Text>
                       <View style={styles.contactFormActions}>
                         <TouchableOpacity
                           style={styles.contactSaveButton}
@@ -1848,6 +2216,9 @@ export default function RealMapScreen({ navigation }: any) {
                     </View>
                   )}
                 </View>
+
+                {/* Roof measurements — on-demand takeoff (each order ~10¢) */}
+                <RoofTakeoffCard knock={detailKnock} />
 
                 {/* Lifecycle status + role-legal actions (in-flight leads) */}
                 {detailKnock.status && (
@@ -1925,6 +2296,7 @@ export default function RealMapScreen({ navigation }: any) {
                 </TouchableOpacity>
               </>
             )}
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -1974,6 +2346,37 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#e5e7eb',
   },
   pendingText: { fontSize: 11, color: '#b45309', textAlign: 'center', fontWeight: '600' },
+  roofHint: { fontSize: 10, color: '#9ca3af', marginBottom: 8, paddingHorizontal: 2 },
+  doorStatsLine: { fontSize: 12, color: '#374151', marginBottom: 8, lineHeight: 17 },
+  shingleRow: { flexDirection: 'row', gap: 6, marginBottom: 10 },
+  previewBox: {
+    backgroundColor: '#f8fafc', borderRadius: 10, padding: 10, marginBottom: 10,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: '#e2e8f0',
+  },
+  previewLoading: { fontSize: 11, color: '#9ca3af', marginBottom: 10 },
+  shingleChip: {
+    flex: 1, paddingVertical: 7, borderRadius: 8,
+    backgroundColor: '#f3f4f6', alignItems: 'center',
+  },
+  shingleChipOn: { backgroundColor: '#1e40af' },
+  shingleText: { fontSize: 11, fontWeight: '700', color: '#6b7280' },
+  shingleTextOn: { color: 'white' },
+  obsRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    marginBottom: 10, flexWrap: 'wrap',
+  },
+  obsPrompt: { fontSize: 11, color: '#6b7280', flexBasis: '100%', marginBottom: 4 },
+  obsBtn: {
+    flex: 1, backgroundColor: '#f3f4f6', borderRadius: 8,
+    paddingVertical: 8, alignItems: 'center',
+  },
+  obsBtnYes: { backgroundColor: '#fee2e2' },
+  obsBtnText: { fontSize: 11, fontWeight: '700', color: '#374151' },
+  damageRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 },
+  damagePill: { borderRadius: 6, paddingHorizontal: 9, paddingVertical: 3 },
+  damagePillText: { color: 'white', fontSize: 11, fontWeight: '800', letterSpacing: 0.4 },
+  damageReasons: { flex: 1, fontSize: 11, color: '#6b7280' },
+  damageCaveat: { fontSize: 9, color: '#9ca3af', marginBottom: 8, fontStyle: 'italic' },
   ratingRow: {
     flexDirection: 'row', alignItems: 'center', gap: 10,
     marginBottom: 8, paddingHorizontal: 2,
@@ -2101,16 +2504,26 @@ const styles = StyleSheet.create({
   // Detail sheet
   detailSheet: {
     backgroundColor: 'white', borderTopLeftRadius: 24, borderTopRightRadius: 24,
-    padding: 20, paddingBottom: 36,
+    paddingHorizontal: 20, paddingTop: 20, paddingBottom: 12,
+    // Bounded so the sheet can never exceed the screen. Slightly taller than
+    // pickerSheet's 78% because this view is read-only and has no keyboard.
+    maxHeight: '88%',
     shadowColor: '#000', shadowOffset: { width: 0, height: -3 },
     shadowOpacity: 0.1, shadowRadius: 6, elevation: 10,
   },
+  detailScroll: { flexGrow: 0 },
+  detailScrollContent: { paddingBottom: 24 },
   detailLabelRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
   detailEmoji: { fontSize: 40 },
   detailLabelName: { fontSize: 18, fontWeight: '700', color: '#111827' },
   detailAddress: { fontSize: 13, color: '#6b7280', marginTop: 2 },
   detailAddressLink: { fontSize: 13, color: '#1e40af', marginTop: 2, textDecorationLine: 'underline' },
   detailMetaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 },
+  reknockButton: {
+    backgroundColor: '#1e40af', borderRadius: 12,
+    paddingVertical: 14, alignItems: 'center', marginBottom: 12,
+  },
+  reknockButtonText: { color: 'white', fontSize: 15, fontWeight: '800' },
   detailMeta: { fontSize: 13, color: '#6b7280' },
   detailMetaBadge: {
     fontSize: 12, color: '#1e40af', backgroundColor: '#dbeafe',

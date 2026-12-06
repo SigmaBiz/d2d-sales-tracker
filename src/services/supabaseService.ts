@@ -11,7 +11,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import { supabase, SupabaseKnock, SupabaseKnockHistory, SupabaseContact } from './supabaseClient';
-import { Knock, KnockContact, KnockOutcome, AppNotification } from '../types';
+import { Knock, KnockContact, KnockOutcome, AppNotification, RoofTakeoff } from '../types';
 import {
   newKnockId, mergeKnocks, removeSynced, reviveKnocks, capCache,
   QueuedKnock, normalizeQueue,
@@ -19,6 +19,30 @@ import {
 
 const OFFLINE_QUEUE_KEY = '@knock_offline_queue';
 const KNOCKS_CACHE_KEY = '@knocks_cache';
+const REKNOCK_QUEUE_KEY = '@reknock_queue';
+const PENDING_EDITS_KEY = '@pending_edits';
+
+/**
+ * Edits to an EXISTING knock that could not reach the server.
+ *
+ * Separate from the new-knock queue because these are targeted field updates,
+ * not whole rows. Re-upserting the entire knock would be simpler but would
+ * clobber server-side state the device may not know about (lifecycle status,
+ * attempt_count changed on another device) — this codebase has been bitten by
+ * that shape of bug before, so the edits stay surgical.
+ *
+ * Replayed in recorded order so label→contact→property on one door lands the
+ * way the user entered it.
+ */
+type PendingEdit =
+  | { kind: 'label'; knockId: string; previousLabel: string; newLabel: string;
+      notes?: string; at: string }
+  | { kind: 'contact'; knockId: string;
+      data: { name?: string; phone?: string; email?: string; insurance_carrier?: string };
+      at: string }
+  | { kind: 'property'; knockId: string;
+      data: { year_built?: number; sqft?: number; roof_replaced_year?: number; shingle_type?: string };
+      at: string };
 const TEAM_ID_KEY = '@team_id';
 const TEAM_SETUP_DONE_KEY = '@team_setup_done';
 const MAX_HISTORY_PER_KNOCK = 10;
@@ -518,6 +542,67 @@ export class SupabaseService {
     }
   }
 
+  // ── Roof takeoff (on demand; each order costs ~10¢ server-side) ──────────────
+
+  private static roofCacheKey(knockId: string) { return `@roof_takeoff_${knockId}`; }
+
+  /** Last takeoff seen for this door on this phone — readable with no signal. */
+  static async getCachedRoofTakeoff(knockId: string): Promise<RoofTakeoff | null> {
+    try {
+      const raw = await AsyncStorage.getItem(this.roofCacheKey(knockId));
+      return raw ? (JSON.parse(raw) as RoofTakeoff) : null;
+    } catch { return null; }
+  }
+
+  private static async cacheRoofTakeoff(knockId: string, t: RoofTakeoff | null) {
+    try {
+      // a `running` row is transient: keep showing the last finished one offline
+      if (t && t.status !== 'running') await AsyncStorage.setItem(this.roofCacheKey(knockId), JSON.stringify(t));
+    } catch { /* cache is best-effort */ }
+  }
+
+  private static async roofCall(
+    method: 'GET' | 'POST', knockId: string, force: boolean, timeoutMs: number
+  ): Promise<{ ok: boolean; takeoff?: RoofTakeoff | null; error?: string }> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) return { ok: false, error: 'Not authenticated' };
+      const url = method === 'GET'
+        ? `${API_BASE}/api/roof/takeoff?knock_id=${encodeURIComponent(knockId)}`
+        : `${API_BASE}/api/roof/takeoff`;
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: method === 'POST' ? JSON.stringify({ knock_id: knockId, force }) : undefined,
+        signal: ctrl.signal,
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 202) return { ok: false, error: body.error ?? `HTTP ${res.status}` };
+      const takeoff = (body.takeoff ?? null) as RoofTakeoff | null;
+      await this.cacheRoofTakeoff(knockId, takeoff);
+      return { ok: true, takeoff };
+    } catch (err: any) {
+      // An aborted ORDER keeps running on the server; the card polls GET to pick it up.
+      if (err?.name === 'AbortError') return { ok: false, error: 'timeout' };
+      return { ok: false, error: err?.message ?? 'Network error' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Latest takeoff for a door. Never spends. */
+  static getRoofTakeoff(knockId: string) {
+    return this.roofCall('GET', knockId, false, 15_000);
+  }
+
+  /** Order a takeoff (~10¢). Returns the stored one instead unless `force`. */
+  static orderRoofTakeoff(knockId: string, force = false) {
+    return this.roofCall('POST', knockId, force, 75_000);
+  }
+
   /**
    * Every relabel in the period — the raw material for trajectory stats.
    * knocks.label is only the CURRENT state, so without these a door that was
@@ -541,6 +626,192 @@ export class SupabaseService {
       return [];
     }
     return (data ?? []) as Array<{ knock_id: string; previous_label?: string; new_label: string; changed_at: string }>;
+  }
+
+  /**
+   * Record another knock at an existing door — the tally.
+   *
+   * Increments attempt_count, stamps last_knocked_at, and appends a
+   * knock_history row so the individual attempt timestamps survive for the
+   * "what time does this door answer" analysis. `knocked_at` is deliberately
+   * untouched: it means FIRST knock, and the date windows, trajectory stats
+   * and funnel all key off it.
+   *
+   * Offline: queued as a pending increment and replayed on reconnect, because
+   * re-knocking is a field action and the whole point of the offline work was
+   * that field actions never depend on signal.
+   */
+  static async recordReknock(
+    knockId: string,
+    currentLabel: KnockOutcome,
+  ): Promise<{ ok: boolean; attemptCount?: number; error?: string }> {
+    const nowIso = new Date().toISOString();
+
+    try {
+      // Read-modify-write. A race would need two devices on the same door in
+      // the same second; the cost is one undercounted attempt, which is not
+      // worth a transaction here.
+      const { data: cur, error: readErr } = await supabase
+        .from('knocks')
+        .select('attempt_count')
+        .eq('id', knockId)
+        .maybeSingle();
+      if (readErr) throw readErr;
+      if (!cur) throw new Error('not_on_server');
+
+      const next = (cur.attempt_count ?? 1) + 1;
+      const { error: updErr } = await supabase
+        .from('knocks')
+        .update({ attempt_count: next, last_knocked_at: nowIso })
+        .eq('id', knockId);
+      if (updErr) throw updErr;
+
+      // Timestamped trail. same→same label is what marks it as a re-knock
+      // rather than a relabel; the UI renders it accordingly.
+      await supabase.from('knock_history').insert({
+        knock_id: knockId,
+        user_id: this.userId ?? undefined,
+        previous_label: currentLabel,
+        new_label: currentLabel,
+        notes: `Knocked again (attempt ${next})`,
+      });
+
+      return { ok: true, attemptCount: next };
+    } catch (err: any) {
+      // Offline or not-yet-synced — queue it.
+      await this.queueReknock(knockId, nowIso);
+      return { ok: true, error: 'queued' };
+    }
+  }
+
+  private static async queueReknock(knockId: string, atIso: string): Promise<void> {
+    try {
+      const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+      const q: Array<{ knockId: string; at: string }> = raw ? JSON.parse(raw) : [];
+      q.push({ knockId, at: atIso });
+      await AsyncStorage.setItem(REKNOCK_QUEUE_KEY, JSON.stringify(q));
+    } catch (err: any) {
+      console.warn('[Supabase] could not queue re-knock:', err?.message);
+    }
+  }
+
+  /** Replay queued re-knocks. Called from the same drains as the knock queue. */
+  static async syncReknocks(): Promise<number> {
+    let queue: Array<{ knockId: string; at: string }> = [];
+    try {
+      const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+      queue = raw ? JSON.parse(raw) : [];
+    } catch { return 0; }
+    if (!queue.length || !this.userId) return 0;
+
+    const remaining: typeof queue = [];
+    let applied = 0;
+    for (const item of queue) {
+      try {
+        const { data: cur, error } = await supabase
+          .from('knocks').select('attempt_count').eq('id', item.knockId).maybeSingle();
+        if (error || !cur) { remaining.push(item); continue; }
+        const { error: updErr } = await supabase
+          .from('knocks')
+          .update({ attempt_count: (cur.attempt_count ?? 1) + 1, last_knocked_at: item.at })
+          .eq('id', item.knockId);
+        if (updErr) { remaining.push(item); continue; }
+        applied++;
+      } catch {
+        remaining.push(item);
+      }
+    }
+    await AsyncStorage.setItem(REKNOCK_QUEUE_KEY, JSON.stringify(remaining));
+    return applied;
+  }
+
+  /** Locally-queued re-knocks for a door, so the UI can show the tally
+   *  optimistically before it has synced. */
+  static async pendingReknockCount(knockId: string): Promise<number> {
+    try {
+      const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+      const q: Array<{ knockId: string }> = raw ? JSON.parse(raw) : [];
+      return q.filter(i => i.knockId === knockId).length;
+    } catch { return 0; }
+  }
+
+  // ── Offline edits to existing knocks ──────────────────────────────────────
+
+  private static async getPendingEdits(): Promise<PendingEdit[]> {
+    try {
+      const raw = await AsyncStorage.getItem(PENDING_EDITS_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch { return []; }
+  }
+
+  /**
+   * Record an edit that couldn't reach the server.
+   *
+   * If the knock itself is STILL in the new-knock queue (never synced), the
+   * edit is folded into that queued row instead. Otherwise sync would insert
+   * the door with its old label and then immediately update it — two writes,
+   * and a window where the wrong label is live.
+   */
+  private static async queueEdit(edit: PendingEdit): Promise<void> {
+    try {
+      const queue = await this.getOfflineQueue();
+      const idx = queue.findIndex(e => e.knock.id === edit.knockId);
+      if (idx >= 0) {
+        const entry = queue[idx];
+        if (edit.kind === 'label') {
+          entry.knock = { ...entry.knock, label: edit.newLabel as KnockOutcome, notes: edit.notes };
+        } else if (edit.kind === 'contact') {
+          entry.contact = { ...(entry.contact ?? {}), ...edit.data };
+        } else {
+          entry.property = { ...(entry.property ?? {}), ...edit.data };
+        }
+        queue[idx] = entry;
+        await AsyncStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+        return;
+      }
+
+      const edits = await this.getPendingEdits();
+      edits.push(edit);
+      await AsyncStorage.setItem(PENDING_EDITS_KEY, JSON.stringify(edits));
+    } catch (err: any) {
+      console.warn('[Supabase] could not queue edit:', err?.message);
+    }
+  }
+
+  /** Replay queued edits in order. Failures stay queued for the next drain. */
+  static async syncPendingEdits(): Promise<number> {
+    if (!this.userId) return 0;
+    const edits = await this.getPendingEdits();
+    if (!edits.length) return 0;
+
+    const remaining: PendingEdit[] = [];
+    let applied = 0;
+
+    for (const edit of edits) {
+      try {
+        if (edit.kind === 'label') {
+          await this.updateKnockLabel(
+            edit.knockId, edit.previousLabel as KnockOutcome,
+            edit.newLabel as KnockOutcome, edit.notes, { noQueue: true },
+          );
+        } else if (edit.kind === 'contact') {
+          await this.upsertContact(edit.knockId, edit.data, { noQueue: true });
+        } else {
+          await this.updateKnockProperty(edit.knockId, edit.data, { noQueue: true });
+        }
+        applied++;
+      } catch {
+        remaining.push(edit);
+      }
+    }
+
+    await AsyncStorage.setItem(PENDING_EDITS_KEY, JSON.stringify(remaining));
+    return applied;
+  }
+
+  /** Queued edits awaiting upload — feeds the pending badge. */
+  static async pendingEditCount(): Promise<number> {
+    return (await this.getPendingEdits()).length;
   }
 
   /** Append-only event history for one knock (the per-lead Log). */
@@ -684,11 +955,18 @@ export class SupabaseService {
    * Update a knock's label. Writes new label to knocks table and appends
    * to knock_history (capped at MAX_HISTORY_PER_KNOCK).
    */
+  /**
+   * Relabel a door. Offline-safe: a failed write is QUEUED, not thrown, so
+   * relabelling works in the field like every other action. `noQueue` is set
+   * when replaying from the queue, so a persistent failure can't re-queue
+   * itself forever.
+   */
   static async updateKnockLabel(
     knockId: string,
     previousLabel: KnockOutcome,
     newLabel: KnockOutcome,
-    notes?: string
+    notes?: string,
+    opts?: { noQueue?: boolean },
   ): Promise<void> {
     if (!this.userId) throw new Error('Not authenticated');
 
@@ -699,7 +977,14 @@ export class SupabaseService {
       .eq('id', knockId)
       .eq('user_id', this.userId);
 
-    if (updateError) throw updateError;
+    if (updateError) {
+      if (opts?.noQueue) throw updateError;
+      await this.queueEdit({
+        kind: 'label', knockId, previousLabel, newLabel, notes,
+        at: new Date().toISOString(),
+      });
+      return;   // caller treats this as success — the change IS durable locally
+    }
 
     // Append history entry
     const historyRow: SupabaseKnockHistory = {
@@ -750,12 +1035,40 @@ export class SupabaseService {
       // Offline or server trouble — serve the cache rather than an empty map.
       console.warn('[Supabase] getKnocks failed, using cache:', error.message);
       const cached = await this.getCachedKnocks();
-      return mergeKnocks(cached, pending);
+      return this.applyPendingEdits(mergeKnocks(cached, pending));
     }
 
     const server = data.map(this.rowToKnock);
     await this.setCachedKnocks(server);
-    return mergeKnocks(server, pending);
+    return this.applyPendingEdits(mergeKnocks(server, pending));
+  }
+
+  /**
+   * Overlay queued edits on top of server data.
+   *
+   * Without this an offline relabel would appear to work and then REVERT on
+   * the next map refresh: the server still holds the old label, and the knock
+   * is not a pending NEW knock so mergeKnocks wouldn't cover it. Applied in
+   * recorded order so the last edit wins, matching replay order.
+   */
+  private static async applyPendingEdits(knocks: Knock[]): Promise<Knock[]> {
+    const edits = await this.getPendingEdits();
+    if (!edits.length) return knocks;
+
+    const byId = new Map(knocks.map(k => [k.id, k]));
+    for (const edit of edits) {
+      const k = byId.get(edit.knockId);
+      if (!k) continue;
+      if (edit.kind === 'label') {
+        byId.set(edit.knockId, {
+          ...k, label: edit.newLabel as KnockOutcome, notes: edit.notes ?? k.notes,
+        });
+      } else if (edit.kind === 'property') {
+        byId.set(edit.knockId, { ...k, ...edit.data } as Knock);
+      }
+      // 'contact' lives in a separate table and isn't part of the Knock shape.
+    }
+    return [...byId.values()];
   }
 
   private static async getCachedKnocks(): Promise<Knock[]> {
@@ -922,6 +1235,19 @@ export class SupabaseService {
    */
   static async upsertContact(
     knockId: string,
+    data: { name?: string; phone?: string; email?: string; insurance_carrier?: string },
+    opts?: { noQueue?: boolean },
+  ): Promise<void> {
+    try {
+      await this.upsertContactInner(knockId, data);
+    } catch (err) {
+      if (opts?.noQueue) throw err;
+      await this.queueEdit({ kind: 'contact', knockId, data, at: new Date().toISOString() });
+    }
+  }
+
+  private static async upsertContactInner(
+    knockId: string,
     data: { name?: string; phone?: string; email?: string; insurance_carrier?: string }
   ): Promise<void> {
     const { data: existing } = await supabase
@@ -967,7 +1293,8 @@ export class SupabaseService {
 
   static async updateKnockProperty(
     knockId: string,
-    data: { year_built?: number; sqft?: number }
+    data: { year_built?: number; sqft?: number; roof_replaced_year?: number; shingle_type?: string },
+    opts?: { noQueue?: boolean },
   ): Promise<void> {
     if (!this.userId) throw new Error('Not authenticated');
 
@@ -976,11 +1303,16 @@ export class SupabaseService {
       .update({
         year_built: data.year_built ?? null,
         sqft: data.sqft ?? null,
+        roof_replaced_year: data.roof_replaced_year ?? null,
+        shingle_type: data.shingle_type ?? null,
       })
       .eq('id', knockId)
       .eq('user_id', this.userId);
 
-    if (error) throw error;
+    if (error) {
+      if (opts?.noQueue) throw error;
+      await this.queueEdit({ kind: 'property', knockId, data, at: new Date().toISOString() });
+    }
   }
 
   // ── Offline Queue ───────────────────────────────────────────────────────────
@@ -997,7 +1329,21 @@ export class SupabaseService {
     if (!this.userId) return { synced: 0, failed: 0 };
 
     const queue = await this.getOfflineQueue();
-    if (queue.length === 0) return { synced: 0, failed: 0 };
+    // Do NOT early-return on an empty knock queue: edits and tallies live in
+    // their own queues and are drained below. Returning here would strand an
+    // offline relabel forever whenever there happened to be no new knocks
+    // waiting — the common case, since knocks sync fast.
+    const [editCount, reknockRaw] = await Promise.all([
+      this.pendingEditCount(),
+      AsyncStorage.getItem(REKNOCK_QUEUE_KEY),
+    ]);
+    const reknockCount = (() => {
+      try { return reknockRaw ? (JSON.parse(reknockRaw) as unknown[]).length : 0; }
+      catch { return 0; }
+    })();
+    if (queue.length === 0 && editCount === 0 && reknockCount === 0) {
+      return { synced: 0, failed: 0 };
+    }
 
     this.syncing = true;
     const syncedIds: string[] = [];
@@ -1045,6 +1391,16 @@ export class SupabaseService {
         OFFLINE_QUEUE_KEY,
         JSON.stringify(current.filter(e => !done.has(e.knock.id)))
       );
+
+      // Edits to existing knocks replay before tallies: a relabel and a tally
+      // on the same door should land in the order they were made.
+      await this.syncPendingEdits();
+
+      // Re-knock tallies drain on the same triggers — they are field actions
+      // too, and a tally stranded offline is lost work just like a knock.
+      // Runs after the knock upserts so a re-knock on a brand-new door finds
+      // its row already present.
+      await this.syncReknocks();
     } finally {
       this.syncing = false;
     }
@@ -1069,9 +1425,23 @@ export class SupabaseService {
     return !stillQueued;
   }
 
-  /** How many knocks are waiting to upload — drives the pending badge. */
+  /**
+   * Everything waiting to upload — new knocks, edits to existing ones, and
+   * re-knock tallies. All three are field work; the badge must count them all
+   * or it quietly understates what is still on the phone.
+   */
   static async pendingCount(): Promise<number> {
-    return (await this.getOfflineQueue()).length;
+    const [knocks, edits, reknocks] = await Promise.all([
+      this.getOfflineQueue(),
+      this.getPendingEdits(),
+      (async () => {
+        try {
+          const raw = await AsyncStorage.getItem(REKNOCK_QUEUE_KEY);
+          return raw ? (JSON.parse(raw) as unknown[]) : [];
+        } catch { return []; }
+      })(),
+    ]);
+    return knocks.length + edits.length + reknocks.length;
   }
 
 
@@ -1090,8 +1460,12 @@ export class SupabaseService {
       photo_url: row.photo_url ?? undefined,
       storm_date: row.storm_date ?? undefined,
       knocked_at: new Date(row.knocked_at),
+      attempt_count: row.attempt_count ?? 1,
+      last_knocked_at: row.last_knocked_at ?? undefined,
       syncStatus: 'synced',
       year_built: row.year_built ?? undefined,
+      roof_replaced_year: row.roof_replaced_year ?? undefined,
+      shingle_type: row.shingle_type ?? undefined,
       sqft: row.sqft ?? undefined,
       service_type: row.service_type ?? undefined,
       status: row.status ?? undefined,

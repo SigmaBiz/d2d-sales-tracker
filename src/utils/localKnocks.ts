@@ -55,7 +55,10 @@ export interface QueuedKnock {
     email?: string;
     insurance_carrier?: string;
   };
-  property?: { year_built?: number; sqft?: number };
+  property?: {
+    year_built?: number; sqft?: number;
+    roof_replaced_year?: number; shingle_type?: string;
+  };
 }
 
 /**

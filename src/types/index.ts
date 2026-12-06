@@ -132,7 +132,11 @@ export interface Knock {
   rating?: number;
   photo_url?: string;
   storm_date?: string; // YYYY-MM-DD of storm that prompted this canvass
-  knocked_at: Date;
+  knocked_at: Date;          // FIRST knock — analytics key off this; never reused
+  /** How many times this door has been knocked. 1 = first visit. */
+  attempt_count?: number;
+  /** Most recent attempt. Distinct from knocked_at on purpose. */
+  last_knocked_at?: string;
   syncStatus: 'pending' | 'synced';
   // Lead lifecycle (F2a). Null/undefined until a door enters an inspection flow.
   service_type?: ServiceType;
@@ -141,6 +145,11 @@ export interface Knock {
   date_of_loss?: string;     // YYYY-MM-DD storm/campaign date governing the cycle
   appointment_at?: string;   // ISO — current scheduled inspection time (scheduled flow)
   year_built?: number; // property year built (from Redfin/manual entry)
+  /** Year the ROOF was last replaced. Distinct from year_built on purpose —
+   *  roofs get replaced, so house age is only an estimate of roof age. */
+  roof_replaced_year?: number;
+  /** 3tab | architectural | class4 | unknown — drives modelled resistance. */
+  shingle_type?: string;
   sqft?: number;       // property square footage (from Redfin/manual entry)
   history?: Array<{
     previous_label: KnockOutcome;
@@ -148,6 +157,32 @@ export interface Knock {
     changed_at: Date;
     notes?: string;
   }>;
+}
+
+/**
+ * One roof-takeoff order (table roof_takeoffs, written only by api/roof/takeoff).
+ * `result` is the roof-takeoff engine's TakeoffResult; the app reads only the
+ * fields typed here. Linear items are decimal feet.
+ */
+export type RoofTakeoffStatus = 'running' | 'ok' | 'no_building' | 'error';
+export interface RoofTakeoffLines { ridge: number; hip: number; valley: number; eave: number; rake: number; perimeter: number }
+export interface RoofTakeoff {
+  id: string;
+  knock_id: string;
+  status: RoofTakeoffStatus;
+  grade?: 'GREEN' | 'YELLOW' | 'RED' | null;
+  squares?: number | null;
+  pitch?: string | null;
+  error?: string | null;
+  engine_version?: string | null;
+  imagery_date?: string | null;
+  created_at: string;
+  finished_at?: string | null;
+  result?: {
+    totals: { squares: number; pitch: string; lines: RoofTakeoffLines | null; warnings: string[] };
+    confidence: { grade: 'GREEN' | 'YELLOW' | 'RED'; reasons: string[] };
+    building: { distanceM: number; locatedBy?: 'address' | 'pin' };
+  } | null;
 }
 
 export interface KnockContact {
